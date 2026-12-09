@@ -15,7 +15,7 @@ PLATFORMS := tg5040 tg5050 h700
 # unknown -D cache args) and scripts/assert-build.sh is the only thing that
 # would catch it.
 DSPERATE_REPO := https://github.com/beebono/DSperate
-DSPERATE_TAG  := v3.0.5
+DSPERATE_TAG  := v4.4.2
 
 # ── Docker toolchain images ───────────────────────────────────────────────────
 TG5040_IMAGE := ghcr.io/loveretro/tg5040-toolchain:latest
@@ -34,8 +34,8 @@ H700_CPUFLAGS   := -mcpu=cortex-a53 -mtune=cortex-a53
 #
 # The ceiling is per platform because the toolchains genuinely differ: tg5040
 # and h700 are GCC 8.3.0 over a glibc 2.28 sysroot, while tg5050 is GCC 10.3.0
-# over glibc 2.33. Measured at v3.0.5: tg5040 and h700 come in at GLIBC_2.18,
-# tg5050 at GLIBC_2.33.
+# over glibc 2.33. Measured at v4.4.2: tg5040 and h700 come in at GLIBC_2.27
+# (memfd_create), tg5050 at GLIBC_2.33.
 #
 # Each ceiling is the toolchain's own floor, not the device's, so it fails loudly
 # if a build ever reaches outside its sysroot. The devices are looser -- 2.33 on
@@ -98,9 +98,13 @@ DOCKER_RUN_h700   := docker run --rm -v $(ROOT):/build $(H700_IMAGE)   $(DOCKER_
 #   and dlopens the library, so the sysroot needs no curl headers.
 # NET=ON builds netplay (vendored slirp and enet). It is upstream's default too,
 #   but spelled out so an upstream default change cannot flip it unnoticed.
-# VULKAN=OFF: none of these SoCs has Vulkan, and upstream enables the tier
-#   whenever the build host happens to have <vulkan/vulkan.h>, so leaving it to
-#   detection would make the binary depend on the container image.
+# VULKAN=OFF: upstream's Vulkan presenter and 3D raster can run on some of
+#   these SoCs, but upstream enables the tier whenever the build host happens
+#   to have <vulkan/vulkan.h>, so leaving it to detection would make the binary
+#   depend on the container image.
+# GLES=OFF: upstream's OpenGL ES 3D raster is on by default and dlopens
+#   libEGL/libGLESv2 at run time. Off keeps 3D on the software raster the pak
+#   has always shipped.
 DSP_CMAKE_COMMON := \
 	-G Ninja \
 	-DCMAKE_BUILD_TYPE=Release \
@@ -113,6 +117,7 @@ DSP_CMAKE_COMMON := \
 	-DDSPERATE_CHEEVOS=ON \
 	-DDSPERATE_NET=ON \
 	-DDSPERATE_VULKAN=OFF \
+	-DDSPERATE_GLES=OFF \
 	-DDSPERATE_PGO=$(DSPERATE_PGO)
 
 # DSperate uses std::thread but never links Threads::Threads. Upstream never
@@ -123,12 +128,11 @@ DSP_CMAKE_COMMON := \
 # push-state/pop-state keeps --no-as-needed off everything else.
 DSP_PTHREAD_LIBS := -Wl,--push-state,--no-as-needed -lpthread -Wl,--pop-state
 
-# The test executables use std::filesystem through the core, and on GCC 8 that
-# lives in a separate libstdc++fs. Upstream links it into dsperate itself when
-# GCC < 9, but not into the tests. GCC 10 still ships the library, so this
-# needs no compiler check; it is ctest-only because the shipping binary
-# already gets it from upstream. https://github.com/beebono/DSperate/issues/24
-DSP_CTEST_LIBS := $(DSP_PTHREAD_LIBS) -lstdc++fs
+# The test executables need pthread the same way. std::filesystem's
+# libstdc++fs on GCC 8 is no longer named here: upstream links it PUBLIC on the
+# core when GCC < 9, so every test gets it through dsperate_core.
+# https://github.com/beebono/DSperate/issues/24
+DSP_CTEST_LIBS := $(DSP_PTHREAD_LIBS)
 
 .PHONY: all build clone verify-pin patch dist release bump-version push lint test test-native screenshots clean clean-docker
 
@@ -248,7 +252,9 @@ endif
 # runs on, as PNGs in build/screenshots. scripts/render-menu.cpp links the
 # menu that ships and draws it over a stand-in game; nothing needs a device.
 # Built and run in the tg5040 container like ctest, so it runs natively on an
-# arm64 host and needs qemu anywhere else.
+# arm64 host and needs qemu anywhere else. scripts/screenshots/CMakeLists.txt
+# builds it against the patched tree's own core, frontend video and i18n
+# libraries, without LTO so their archives hold plain objects.
 #
 # The launcher fonts are fetched at a pinned commit rather than vendored:
 # MinUI carries no licence and NextUI's is noncommercial, so neither can ship
@@ -258,23 +264,22 @@ MINUI_FONT_URL  := https://raw.githubusercontent.com/shauninman/MinUI/53e0296ea5
 NEXTUI_FONT_URL := https://raw.githubusercontent.com/LoveRetro/NextUI/be751f7812bcfc1181b2f0da285bfcb02a5d57c3/skeleton/SYSTEM/res/font1.ttf
 
 screenshots: clone verify-pin
-	mkdir -p $(SCREENSHOTS)/fonts $(SCREENSHOTS)/obj
+	mkdir -p $(SCREENSHOTS)/fonts $(SCREENSHOTS)/cmake
 	$(DOCKER_RUN_tg5040) bash -c 'set -euo pipefail; \
-	  F=/build/build/screenshots/fonts; O=/build/build/screenshots/obj; \
+	  F=/build/build/screenshots/fonts; C=/build/build/screenshots/cmake; \
 	  fetch() { [ -s "$$2" ] || wget -q -O "$$2" "$$1" || { rm -f "$$2"; echo "screenshots: cannot fetch $$1; the built-in font stands in"; }; }; \
 	  fetch "$(MINUI_FONT_URL)" $$F/BPreplayBold-unhinted.otf; \
 	  fetch "$(NEXTUI_FONT_URL)" $$F/font1.ttf; \
-	  cd /build/src/DSperate; \
-	  for c in miniz miniz_tdef miniz_tinfl; do $$CC -O2 -w -Isrc -c src/core/cart/miniz/$$c.c -o $$O/$$c.o; done; \
-	  $$CC -O2 -Isrc -c src/core/gpu/pow_compat.c -o $$O/pow_compat.o; \
-	  $$CXX -std=c++17 -O2 -w -Isrc -c src/frontend/sdl/minui_stb.cpp -o $$O/minui_stb.o; \
-	  $$CXX -std=c++17 -O2 -Isrc -static-libstdc++ -static-libgcc /build/scripts/render-menu.cpp \
-	    src/frontend/sdl/minui_menu.cpp src/frontend/sdl/minui_gfx.cpp src/frontend/sdl/menu.cpp \
-	    src/frontend/sdl/settings.cpp src/frontend/sdl/minui_shader.cpp src/frontend/sdl/minui_resample.cpp src/frontend/video/layout.cpp \
-	    $$O/pow_compat.o \
-	    $$O/minui_stb.o $$O/miniz.o $$O/miniz_tdef.o $$O/miniz_tinfl.o \
-	    -lm -pthread -o $$O/render-menu; \
-	  $$O/render-menu /build/build/screenshots $$F/BPreplayBold-unhinted.otf $$F/font1.ttf'
+	  cmake -S /build/scripts/screenshots -B $$C $(DSP_CMAKE_COMMON) \
+	    -DDSPERATE_SRC=/build/src/DSperate \
+	    -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
+	    -DCMAKE_TOOLCHAIN_FILE="$$CMAKE_TOOLCHAIN_FILE" \
+	    -DCMAKE_C_FLAGS="-I$$CROSS_ROOT/include/ $(TG5040_CPUFLAGS) -pthread" \
+	    -DCMAKE_CXX_FLAGS="-I$$CROSS_ROOT/include/ $(TG5040_CPUFLAGS) -pthread" \
+	    -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+	    -DCMAKE_CXX_STANDARD_LIBRARIES="$(DSP_PTHREAD_LIBS)" > /build/build/screenshots/configure.log; \
+	  cmake --build $$C --target render-menu -- -j$(DSP_JOBS); \
+	  $$C/render-menu /build/build/screenshots $$F/BPreplayBold-unhinted.otf $$F/font1.ttf'
 
 # ── Dist ──────────────────────────────────────────────────────────────────────
 
@@ -310,6 +315,10 @@ dist-common: clone
 	@# GPLv3: ship the licence with the binaries and record exactly what they
 	@# were built from, so the corresponding-source obligation is answerable.
 	cp $(SRC)/DSperate/LICENSE $(DIST)/LICENSE.DSperate
+	@# The DSi DSP's AAC decoder and Teak interpreter, which upstream vendors and
+	@# compiles in, carry licences of their own (THIRD_PARTY.md).
+	cp $(SRC)/DSperate/src/core/dsp/faad2/COPYING $(DIST)/LICENSE.faad2
+	cp $(SRC)/DSperate/src/core/dsp/teakra/LICENSE $(DIST)/LICENSE.teakra
 	@# Who wrote the shaders COLOUR and PATTERN port, and under what licence.
 	cp THIRD_PARTY.md $(DIST)/THIRD_PARTY.md
 	@# The oldest save state format this build can read. launch.sh compares it

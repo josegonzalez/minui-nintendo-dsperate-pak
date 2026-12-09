@@ -3,10 +3,12 @@
 #include "minui_menu.h"
 #include "minui_shortcuts.h"
 #include "core/io/io.h"
+#include "frontend/i18n/i18n.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -18,33 +20,29 @@ namespace ds::sdl {
 using namespace minui_gfx;
 using namespace minui_shortcuts;
 using B = io::Io::Button;
+using i18n::tr;
 
 namespace {
 
 bool hit(u32 presses, B b) { return (presses >> b) & 1; }
 bool confirm(u32 presses) { return hit(presses, B::BTN_A) || hit(presses, B::BTN_START); }
 
-// The name editor's character sets. Firmware stores each byte as one UTF-16
-// unit, so they are ASCII; the same three upstream's editor offers, so a
-// name typed in either reads back the same.
-const char* const kCharTables[] = {
-  " ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-  " abcdefghijklmnopqrstuvwxyz",
-  " 0123456789.,!?'-&+()/:@",
+// The keyboard's three layers, upstream's own (menu.cpp's kKbLayer), so a
+// name or a credential types the same in either menu: every printable ASCII
+// character is on one of them, and nothing else is, since the firmware keeps
+// a name a UTF-16 unit a byte. The symbol layer's last keys are blank.
+constexpr int kKbRows = 4, kKbCols = 10, kKbLayers = 3;
+const char* const kKbLayer[kKbLayers][kKbRows] = {
+  {"1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_.@"},
+  {"1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM_.@"},
+  {"!\"#$%&'()*", "+,-./:;<=>", "?@[\\]^_`{|", "}~        "},
 };
-const char* const kCharTableNames[] = {"Capitals", "Lowercase", "Numbers & symbols"};
-constexpr int kCharTableCount = 3;
-// Widest a field is laid out before it wraps onto a second line.
-constexpr int kEditCols = 13;
+const char* const kKbLayerNames[kKbLayers] = {"Lowercase", "Capitals", "Symbols"};
 
-int table_of(char c) {
-  for (int t = 0; t < kCharTableCount; ++t)
-    if (std::strchr(kCharTables[t], c)) return t;
-  return 0;
-}
+// pad.stylus_speed: upstream's bounds and step, and what an empty key runs at.
+constexpr double kStylusMin = 0.5, kStylusMax = 16.0, kStylusStep = 0.5, kStylusDefault = 4.0;
 
-
-const char* const kSettingsTitles[5] = {"Emulation", "Visual FX", "Layout", "DS Options", "Shaders"};
+const char* const kSettingsTitles[6] = {"Emulation", "Visual FX", "Layout", "DS Options", "Shaders", "Analog"};
 const char* const kShadersLink = "SHADERS (ADVANCED)";
 
 // Filled, unsmoothed: the battery's bolt and the list's scroll arrows are a
@@ -176,7 +174,7 @@ bool MinUiMenu::open() const { return forwarding() ? fallback_.open() : open_; }
 void MinUiMenu::set_open(bool o) {
   if (!active_) { fallback_.set_open(o); return; }
   if (games_) {
-    // The picker closes the way it opened, on upstream's menu.
+    // The picker or the Wi-Fi page closes the way it opened, on upstream's menu.
     fallback_.set_open(false);
     games_ = false;
     if (!o) return;
@@ -244,6 +242,20 @@ void MinUiMenu::open_games() {
   }
   fallback_.open_games();
 }
+
+void MinUiMenu::set_wifi_host(WifiHost* host) { fallback_.set_wifi_host(host); }
+
+void MinUiMenu::open_wifi() {
+  if (active_) {
+    open_ = false;
+    games_ = true;
+  }
+  fallback_.open_wifi();
+}
+
+void MinUiMenu::set_console_rows(bool power_cycle, int swap_to) { fallback_.set_console_rows(power_cycle, swap_to); }
+
+void MinUiMenu::set_quit_powers_off(bool on) { fallback_.set_quit_powers_off(on); }
 
 const std::string& MinUiMenu::chosen() const { return fallback_.chosen(); }
 
@@ -317,11 +329,14 @@ std::vector<MinUiMenu::Opt> MinUiMenu::options() const {
     v.push_back(Opt::VisualFx);
     v.push_back(Opt::Layout);
     v.push_back(Opt::Controls);
+    // Where upstream's Options has it, after Controls.
+    v.push_back(Opt::Analog);
     // The pak's chords are all on the pad.
     if (host_->has_pad()) v.push_back(Opt::Shortcuts);
     v.push_back(Opt::DsOptions);
   }
-  if (codes_ && !codes_->empty()) v.push_back(Opt::Cheats);
+  // The analog codes are the Analog page's, as upstream lists them.
+  if (have_cheats(false)) v.push_back(Opt::Cheats);
   if (cheevos_) v.push_back(Opt::Achievements);
   if (!net_session_) v.push_back(Opt::Slots);
   if (host_ && host_->has_game()) v.push_back(Opt::SaveChanges);
@@ -342,26 +357,44 @@ std::vector<MinUiMenu::AccountRow> MinUiMenu::account_rows() const {
 }
 
 const Setting* MinUiMenu::table() const {
-  static const Setting* const kTables[5] = {kEmuSettings, kVideoSettings, kLayoutSettings, kUserSettings, kShaderSettings};
-  return kTables[std::clamp(set_table_, 0, kShaderTable)];
+  static const Setting* const kTables[6] = {kEmuSettings, kVideoSettings, kLayoutSettings, kUserSettings, kShaderSettings, kAnalogSettings};
+  return kTables[std::clamp(set_table_, 0, kAnalogTable)];
+}
+
+bool MinUiMenu::row_hidden(const Setting& s) const {
+  if (!std::strcmp(s.key, "ui.language")) return true;
+  // Upstream greys these out with the host's reason; here there is nothing
+  // the player could do about it, so they go.
+  if (s.depends == Dep::HostBacklight || s.depends == Dep::DsiFirmware) return !host_ || !host_->enabled(s);
+  return false;
+}
+
+std::vector<const Setting*> MinUiMenu::page_rows() const {
+  std::vector<const Setting*> out;
+  if (set_table_ == kAnalogTable && have_cheats(true)) out.push_back(nullptr);   // COMPATIBLE CHEATS
+  const Setting* t = table();
+  for (int i = 0; t[i].key; ++i) {
+    if (row_hidden(t[i])) continue;
+    out.push_back(&t[i]);
+    if (set_table_ == 1 && !std::strcmp(t[i].key, "video.preset")) out.push_back(nullptr);   // SHADERS (ADVANCED)
+  }
+  return out;
 }
 
 int MinUiMenu::link_row() const {
-  if (set_table_ != 1) return -1;
-  const Setting* t = table();
-  for (int i = 0; t[i].key; ++i) if (!std::strcmp(t[i].key, "video.preset")) return i + 1;
-  return -1;
+  const std::vector<const Setting*> rows = page_rows();
+  const auto it = std::find(rows.begin(), rows.end(), nullptr);
+  return it == rows.end() ? -1 : static_cast<int>(it - rows.begin());
 }
 
-int MinUiMenu::settings_rows() const { return settings_count(table()) + (link_row() >= 0 ? 1 : 0); }
+int MinUiMenu::settings_rows() const { return static_cast<int>(page_rows().size()); }
 
 const Setting* MinUiMenu::setting_row(int i) const {
-  const int link = link_row();
-  if (link >= 0 && i == link) return nullptr;
-  return &table()[link >= 0 && i > link ? i - 1 : i];
+  const std::vector<const Setting*> rows = page_rows();
+  return i >= 0 && i < static_cast<int>(rows.size()) ? rows[static_cast<size_t>(i)] : nullptr;
 }
 
-bool MinUiMenu::list_page() const { return page() != Page::Root && page() != Page::TextEdit; }
+bool MinUiMenu::list_page() const { return page() != Page::Root && page() != Page::Keyboard; }
 
 MinUiMenu::Result MinUiMenu::update(u32 presses, u32 held, u32 ms) {
   if (forwarding()) return fallback_.update(presses, held, ms);
@@ -402,7 +435,7 @@ MinUiMenu::Result MinUiMenu::handle(u32 presses) {
   case Page::Cheats:         return handle_cheats(presses);
   case Page::CheevosAccount: return handle_account(presses);
   case Page::Cheevos:        return handle_cheevos(presses);
-  case Page::TextEdit:       return handle_text_edit(presses);
+  case Page::Keyboard:       return handle_keyboard(presses);
   case Page::Slots:          return handle_slots(presses);
   case Page::Shortcuts:      return handle_shortcuts(presses);
   }
@@ -415,7 +448,8 @@ void MinUiMenu::move_list(int dir) {
   case Page::Root:     wrap(row_, static_cast<int>(root_items().size())); break;
   case Page::Options:  wrap(opt_row_, static_cast<int>(options().size())); break;
   case Page::Settings: wrap(set_row_[set_table_], settings_rows()); break;
-  case Page::Controls: wrap(bind_row_, host_ ? static_cast<int>(control_rows().size()) : 0); reset_armed_ = false; break;
+  // The bindings, then STYLUS SPEED.
+  case Page::Controls: wrap(bind_row_, host_ ? static_cast<int>(control_rows().size()) + 1 : 0); reset_armed_ = false; break;
   case Page::Cheats:   move_cheat_row(dir); break;
   case Page::CheevosAccount: wrap(account_row_, static_cast<int>(account_rows().size())); break;
   case Page::Cheevos: {
@@ -425,7 +459,7 @@ void MinUiMenu::move_list(int dir) {
   }
   case Page::Slots:    wrap(slots_row_, kAutoSlot + 1); slots_armed_ = false; break;
   case Page::Shortcuts: wrap(short_row_, kShortcutCount + 1); short_armed_ = false; short_refused_ = false; break;
-  case Page::TextEdit: break;
+  case Page::Keyboard: break;
   }
 }
 
@@ -475,8 +509,8 @@ MinUiMenu::Result MinUiMenu::handle_options(u32 presses) {
 
 void MinUiMenu::open_option(Opt o) {
   switch (o) {
-  case Opt::Emulation: case Opt::VisualFx: case Opt::Layout: case Opt::DsOptions:
-    set_table_ = o == Opt::Emulation ? 0 : o == Opt::VisualFx ? 1 : o == Opt::Layout ? 2 : 3;
+  case Opt::Emulation: case Opt::VisualFx: case Opt::Layout: case Opt::DsOptions: case Opt::Analog:
+    set_table_ = o == Opt::Emulation ? 0 : o == Opt::VisualFx ? 1 : o == Opt::Layout ? 2 : o == Opt::Analog ? kAnalogTable : 3;
     set_row_[set_table_] = 0;
     set_top_[set_table_] = 0;
     push(Page::Settings);
@@ -490,11 +524,7 @@ void MinUiMenu::open_option(Opt o) {
     push(Page::Controls);
     break;
   case Opt::Cheats:
-    build_lines();
-    cheat_row_ = 0;
-    cheat_top_ = 0;
-    if (!lines_.empty() && lines_[0].kind != Line::Toggle) move_cheat_row(+1);
-    push(Page::Cheats);
+    open_cheats(false);
     break;
   case Opt::Achievements:
     // The account page first: it says signed in or why not, carries the
@@ -547,10 +577,14 @@ MinUiMenu::Result MinUiMenu::handle_settings(u32 presses) {
   if (hit(presses, B::BTN_R))     row = std::min(n - 1, row + std::max(1, visible_));
   if (row == link_row()) {
     if (confirm(presses) || hit(presses, B::BTN_RIGHT)) {
-      set_table_ = kShaderTable;
-      set_row_[set_table_] = 0;
-      set_top_[set_table_] = 0;
-      push(Page::Settings);
+      if (set_table_ == kAnalogTable) {
+        open_cheats(true);
+      } else {
+        set_table_ = kShaderTable;
+        set_row_[set_table_] = 0;
+        set_top_[set_table_] = 0;
+        push(Page::Settings);
+      }
     } else if (hit(presses, B::BTN_B)) back();
     return Result::None;
   }
@@ -593,8 +627,9 @@ MinUiMenu::Result MinUiMenu::handle_controls(u32 presses) {
   // so the row under the cursor may have gone.
   const std::vector<int> rows = control_rows();
   const int n = static_cast<int>(rows.size());
-  bind_row_ = n > 0 ? std::clamp(bind_row_, 0, n - 1) : 0;
-  const int row = n > 0 ? rows[static_cast<size_t>(bind_row_)] : -1;
+  bind_row_ = std::clamp(bind_row_, 0, n);
+  const bool speed_row = bind_row_ == n;
+  const int row = speed_row ? -1 : rows[static_cast<size_t>(bind_row_)];
   // Repaint when listening stops, even from a capture the device cancelled.
   if (const bool listening = host_->capturing(); listening != listen_shown_) {
     listen_shown_ = listening;
@@ -611,9 +646,10 @@ MinUiMenu::Result MinUiMenu::handle_controls(u32 presses) {
   }
   // With a pad, Clear and Defaults are the west and north buttons by
   // position, so rebinding DS Y and X on this page cannot move them.
+  // Neither is STYLUS SPEED's, which is no binding, as upstream's page has it.
   const bool pad = host_->has_pad();
-  const bool clear = pad ? (faces_ >> 2) & 1 : hit(presses, B::BTN_Y);
-  const bool reset = pad ? (faces_ >> 3) & 1 : hit(presses, B::BTN_X);
+  const bool clear = !speed_row && (pad ? (faces_ >> 2) & 1 : hit(presses, B::BTN_Y));
+  const bool reset = !speed_row && (pad ? (faces_ >> 3) & 1 : hit(presses, B::BTN_X));
   // Defaults wipes the whole column, so it takes a second press, and any
   // other press backs out and does only that.
   if (reset_armed_ && (presses || faces_)) {
@@ -634,8 +670,13 @@ MinUiMenu::Result MinUiMenu::handle_controls(u32 presses) {
     bind_row_ = 0;
     bind_top_ = 0;
   }
-  // A alone opens a capture: Start may be the very control being bound.
-  if (hit(presses, B::BTN_A)) host_->begin_capture(bind_pad_);
+  if (speed_row) {
+    if (hit(presses, B::BTN_LEFT))  step_stylus_speed(-1);
+    if (hit(presses, B::BTN_RIGHT)) step_stylus_speed(+1);
+  } else if (hit(presses, B::BTN_A)) {
+    // A alone opens a capture: Start may be the very control being bound.
+    host_->begin_capture(bind_pad_);
+  }
   if (clear) {
     const SettingsHost::Binding b = host_->binding(bind_pad_, row);
     if (!b.key.empty()) host_->bind(b.key, "none");
@@ -643,6 +684,34 @@ MinUiMenu::Result MinUiMenu::handle_controls(u32 presses) {
   if (reset) { reset_armed_ = true; dirty_ = true; }
   if (hit(presses, B::BTN_B)) pop();
   return Result::None;
+}
+
+// Upstream's step: half a pixel a frame, between its bounds, written as
+// upstream writes it.
+void MinUiMenu::step_stylus_speed(int dir) {
+  const std::string cur = host_->get("pad.stylus_speed");
+  const double value = cur.empty() ? kStylusDefault : std::strtod(cur.c_str(), nullptr);
+  const double next = std::clamp(value + dir * kStylusStep, kStylusMin, kStylusMax);
+  if (next == value) return;
+  char text[16];
+  std::snprintf(text, sizeof text, "%.1f", next);
+  host_->set("pad.stylus_speed", text);
+}
+
+bool MinUiMenu::have_cheats(bool analog) const {
+  if (codes_) for (const cheat::Code& c : *codes_) if (c.analog == analog) return true;
+  return false;
+}
+
+// The Cheats page lists the codes that are not analog patches; the Analog
+// page's COMPATIBLE CHEATS lists those, as upstream splits them.
+void MinUiMenu::open_cheats(bool analog) {
+  cheats_analog_ = analog;
+  build_lines();
+  cheat_row_ = 0;
+  cheat_top_ = 0;
+  if (!lines_.empty() && lines_[0].kind != Line::Toggle) move_cheat_row(+1);
+  push(Page::Cheats);
 }
 
 // A heading wherever the group changes, then every code; notes keep their
@@ -653,6 +722,7 @@ void MinUiMenu::build_lines() {
   int last = -2;
   for (size_t i = 0; i < codes_->size(); ++i) {
     const cheat::Code& c = (*codes_)[i];
+    if (c.analog != cheats_analog_) continue;
     if (c.group != last) {
       if (c.group >= 0 && groups_ && static_cast<size_t>(c.group) < groups_->size())
         lines_.push_back({Line::Heading, c.group});
@@ -732,101 +802,96 @@ MinUiMenu::Result MinUiMenu::handle_cheevos(u32 presses) {
   return Result::None;
 }
 
+// The one place text is typed, as upstream's keyboard page is: a setting's
+// free text (the console's nickname and message) and the RetroAchievements
+// credentials. `title` is kept with the text, since the page that asked is
+// under this one by the time it is drawn.
+void MinUiMenu::open_keyboard(EditDest dest, const std::string& title, const std::string& text, int max) {
+  edit_dest_ = dest;
+  edit_label_ = title;
+  edit_max_ = std::max(0, max);
+  kb_text_ = text.substr(0, static_cast<size_t>(edit_max_));
+  kb_row_ = 1;
+  kb_col_ = 0;
+  // Text all in capitals so far (a nickname, usually) goes on in capitals.
+  const bool caps = std::none_of(kb_text_.begin(), kb_text_.end(), [](char c) { return c >= 'a' && c <= 'z'; }) &&
+                    std::any_of(kb_text_.begin(), kb_text_.end(), [](char c) { return c >= 'A' && c <= 'Z'; });
+  kb_layer_ = caps ? 1 : 0;
+  push(Page::Keyboard);
+}
+
 void MinUiMenu::open_text_edit() {
   const Setting& s = *setting_row(set_row_[set_table_]);
-  edit_dest_ = EditDest::Setting;
   edit_key_ = s.key;
-  edit_label_ = s.label;
-  edit_max_ = s.lo;
   const std::string cur = host_->get(s.key);
-  edit_buf_ = cur.empty() ? default_value(s) : cur;
-  if (static_cast<int>(edit_buf_.size()) > edit_max_) edit_buf_.resize(static_cast<size_t>(edit_max_));
-  if (edit_buf_.empty()) edit_buf_ = " ";   // one space, so there is a character to cycle
-  edit_pos_ = 0;
-  edit_table_ = table_of(edit_buf_[0]);
-  push(Page::TextEdit);
+  // A Text row's `lo` is the most characters it keeps.
+  open_keyboard(EditDest::Setting, tr(s.label), cur.empty() ? default_value(s) : cur, s.lo);
 }
 
 // RetroAchievements' own limits: a username is 20 characters.
 void MinUiMenu::open_credential_edit(EditDest dest) {
-  edit_dest_ = dest;
   edit_key_.clear();
-  edit_label_ = dest == EditDest::CheevosUser ? "RetroAchievements username" : "RetroAchievements password";
-  edit_max_ = dest == EditDest::CheevosUser ? 20 : 32;
-  edit_buf_ = " ";
-  edit_pos_ = 0;
-  edit_table_ = table_of(edit_buf_[0]);
-  push(Page::TextEdit);
+  open_keyboard(dest, dest == EditDest::CheevosUser ? "RetroAchievements username" : "RetroAchievements password",
+                std::string(), dest == EditDest::CheevosUser ? 20 : 32);
 }
 
-MinUiMenu::Result MinUiMenu::handle_text_edit(u32 presses) {
-  const char* tab = kCharTables[edit_table_];
-  const int n = static_cast<int>(std::strlen(tab));
-  if (hit(presses, B::BTN_UP) || hit(presses, B::BTN_DOWN)) {
-    // A character from another set starts the walk at this set's beginning.
-    const char* at = std::strchr(tab, edit_buf_[static_cast<size_t>(edit_pos_)]);
-    int i = at ? static_cast<int>(at - tab) : 0;
-    i = (i + (hit(presses, B::BTN_UP) ? 1 : n - 1)) % n;
-    edit_buf_[static_cast<size_t>(edit_pos_)] = tab[i];
+std::string MinUiMenu::keyboard_field() const {
+  if (page() != Page::Keyboard) return {};
+  std::string out = kb_text_;
+  // A password shows only the character just typed: enough to catch a slip.
+  if (edit_dest_ == EditDest::CheevosPassword && out.size() > 1) out.replace(0, out.size() - 1, out.size() - 1, '*');
+  return out;
+}
+
+// Upstream's keys: the pad walks the grid and wraps, A types, Y deletes, X
+// is a space, L switches case and R the symbols, START finishes and B leaves
+// with nothing written.
+MinUiMenu::Result MinUiMenu::handle_keyboard(u32 presses) {
+  if (hit(presses, B::BTN_UP))    kb_row_ = (kb_row_ + kKbRows - 1) % kKbRows;
+  if (hit(presses, B::BTN_DOWN))  kb_row_ = (kb_row_ + 1) % kKbRows;
+  if (hit(presses, B::BTN_LEFT))  kb_col_ = (kb_col_ + kKbCols - 1) % kKbCols;
+  if (hit(presses, B::BTN_RIGHT)) kb_col_ = (kb_col_ + 1) % kKbCols;
+  if (hit(presses, B::BTN_L)) kb_layer_ = kb_layer_ == 0 ? 1 : 0;
+  if (hit(presses, B::BTN_R)) kb_layer_ = kb_layer_ == 2 ? 0 : 2;
+  const bool room = static_cast<int>(kb_text_.size()) < edit_max_;
+  // Neither RetroAchievements field may hold a space; a name may.
+  const bool spaces = edit_dest_ == EditDest::Setting;
+  if (hit(presses, B::BTN_A)) {
+    const char c = kKbLayer[kb_layer_][kb_row_][kb_col_];
+    if (room && c != ' ') kb_text_ += c;   // a blank key types nothing
   }
-  if (hit(presses, B::BTN_L) || hit(presses, B::BTN_R)) {
-    edit_table_ = (edit_table_ + (hit(presses, B::BTN_L) ? kCharTableCount - 1 : 1)) % kCharTableCount;
-    // The character under the cursor moves into the new set at the same place.
-    const char c = edit_buf_[static_cast<size_t>(edit_pos_)];
-    const char* from = kCharTables[table_of(c)];
-    if (const char* at = std::strchr(from, c)) {
-      const int i = static_cast<int>(at - from);
-      const char* to = kCharTables[edit_table_];
-      if (i < static_cast<int>(std::strlen(to))) edit_buf_[static_cast<size_t>(edit_pos_)] = to[i];
-    }
-  }
-  if (hit(presses, B::BTN_LEFT) && edit_pos_ > 0) {
-    --edit_pos_;
-    edit_table_ = table_of(edit_buf_[static_cast<size_t>(edit_pos_)]);
-  }
-  if (hit(presses, B::BTN_RIGHT)) {
-    // Past the end grows the field, up to what it may hold.
-    if (edit_pos_ + 1 < static_cast<int>(edit_buf_.size())) {
-      ++edit_pos_;
-      edit_table_ = table_of(edit_buf_[static_cast<size_t>(edit_pos_)]);
-    } else if (static_cast<int>(edit_buf_.size()) < edit_max_) {
-      edit_buf_ += ' ';
-      ++edit_pos_;
-    }
-  }
-  if (confirm(presses)) {
-    // Trailing spaces are what moving right leaves, not part of the name.
-    std::string out = edit_buf_;
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    // A credential cannot hold a space at all: one in the middle is a slot
-    // the cursor passed over without choosing.
-    if (edit_dest_ != EditDest::Setting) out.erase(std::remove(out.begin(), out.end(), ' '), out.end());
-    switch (edit_dest_) {
-    case EditDest::Setting:
-      host_->set(edit_key_.c_str(), out);
-      pop();
-      break;
-    case EditDest::CheevosUser:
-      pending_user_ = out;
-      pop();
-      // Straight on to the password, so the two prompts read as one action.
-      if (!pending_user_.empty()) open_credential_edit(EditDest::CheevosPassword);
-      break;
-    case EditDest::CheevosPassword:
-      pop();
-      if (cheevos_) cheevos_->sign_in(pending_user_, out);
-      pending_user_.clear();
-      out.assign(out.size(), ' ');
-      edit_buf_.assign(edit_buf_.size(), ' ');
-      break;
-    }
-    return Result::None;
-  }
-  if (hit(presses, B::BTN_B)) {   // nothing was written until A
+  if (hit(presses, B::BTN_X) && room && spaces) kb_text_ += ' ';
+  if (hit(presses, B::BTN_Y) && !kb_text_.empty()) kb_text_.pop_back();
+  // A password is not left lying about in the string's buffer.
+  const auto wipe = [this] { kb_text_.assign(kb_text_.size(), ' '); kb_text_.clear(); };
+  if (hit(presses, B::BTN_B)) {
+    wipe();
     pop();
     pending_user_.clear();        // a cancelled sign-in cannot be finished later
-    if (edit_dest_ == EditDest::CheevosPassword) edit_buf_.assign(edit_buf_.size(), ' ');
+    return Result::None;
   }
+  if (!hit(presses, B::BTN_START)) return Result::None;
+  std::string out = kb_text_;
+  wipe();
+  switch (edit_dest_) {
+  case EditDest::Setting:
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    host_->set(edit_key_.c_str(), out);
+    pop();
+    break;
+  case EditDest::CheevosUser:
+    pending_user_ = out;
+    pop();
+    // Straight on to the password, so the two prompts read as one action.
+    if (!pending_user_.empty()) open_credential_edit(EditDest::CheevosPassword);
+    break;
+  case EditDest::CheevosPassword:
+    pop();
+    if (cheevos_) cheevos_->sign_in(pending_user_, out);
+    pending_user_.clear();
+    break;
+  }
+  out.assign(out.size(), ' ');
   return Result::None;
 }
 
@@ -1035,7 +1100,7 @@ void MinUiMenu::draw(const Canvas& d) const {
   case Page::Cheats:         draw_cheats(p, m); break;
   case Page::CheevosAccount: draw_account(p, m); break;
   case Page::Cheevos:        draw_cheevos(p, m); break;
-  case Page::TextEdit:       draw_text_edit(p, m); break;
+  case Page::Keyboard:       draw_keyboard(p, m); break;
   case Page::Slots:          draw_slots(p, m); break;
   case Page::Shortcuts:      draw_shortcuts(p, m); break;
   }
@@ -1080,19 +1145,23 @@ int MinUiMenu::draw_hardware(Painter& p, const Metrics& m) const {
   return size;
 }
 
-void MinUiMenu::draw_buttons(Painter& p, const Metrics& m,
-                             const std::vector<std::pair<std::string, std::string>>& pairs, bool right) const {
+int MinUiMenu::buttons_width(const Metrics& m, const std::vector<std::pair<std::string, std::string>>& pairs) const {
+  const int bs = m.u(Metrics::BUTTON_SIZE), margin = m.u(Metrics::BUTTON_MARGIN);
+  const int tiny = m.u(Metrics::FONT_TINY), small = m.u(Metrics::FONT_SMALL);
+  int ow = margin;
+  for (const auto& [button, hint] : pairs)
+    ow += margin + (button.size() == 1 ? bs : bs / 2 + font_->width(tiny, button)) + margin + font_->width(small, hint) + margin;
+  return ow;
+}
+
+int MinUiMenu::draw_buttons(Painter& p, const Metrics& m,
+                            const std::vector<std::pair<std::string, std::string>>& pairs, bool right) const {
   const int bs = m.u(Metrics::BUTTON_SIZE), margin = m.u(Metrics::BUTTON_MARGIN);
   const int tiny = m.u(Metrics::FONT_TINY), small = m.u(Metrics::FONT_SMALL), medium = m.u(Metrics::FONT_MEDIUM);
   const auto button_w = [&](const std::string& b) { return b.size() == 1 ? bs : bs / 2 + font_->width(tiny, b); };
   std::vector<int> widths;
-  int ow = 0;
-  for (const auto& [button, hint] : pairs) {
-    const int w = button_w(button) + margin + font_->width(small, hint) + margin;
-    widths.push_back(w);
-    ow += margin + w;
-  }
-  ow += margin;
+  for (const auto& [button, hint] : pairs) widths.push_back(button_w(button) + margin + font_->width(small, hint) + margin);
+  const int ow = buttons_width(m, pairs);
   const Canvas& c = p.canvas();
   int ox = right ? c.w - m.u(m.padding) - ow : m.u(m.padding);
   const int oy = c.h - m.u(m.padding + Metrics::PILL_SIZE);
@@ -1113,6 +1182,7 @@ void MinUiMenu::draw_buttons(Painter& p, const Metrics& m,
     font_->draw(p, ox + bw + margin, by + (bs - font_->line_height(small)) / 2, small, theme_.hint_text(), hint);
     ox += widths[i] + margin;
   }
+  return ow;
 }
 
 const Image* MinUiMenu::thumbnail(int slot, int w, int h) const {
@@ -1319,7 +1389,7 @@ void MinUiMenu::draw_list(Painter& p, const Metrics& m, const std::string& title
 void MinUiMenu::draw_options(Painter& p, const Metrics& m) const {
   static const char* const kNames[] = {"Emulation", "Visual FX", "Layout", "Controls", "DS Options",
                                        "Cheats", "Achievements", "Manage Save Slots", "Save Changes", "Reset Game",
-                                       "Shortcuts"};
+                                       "Shortcuts", "Analog"};
   const std::vector<Opt> opts = options();
   std::vector<Row> rows;
   for (Opt o : opts) {
@@ -1349,46 +1419,54 @@ void MinUiMenu::draw_settings(Painter& p, const Metrics& m) const {
   for (int i = 0; i < n; ++i) {
     const Setting* row = setting_row(i);
     Row r;
-    if (!row) { r.label = kShadersLink; rows.push_back(r); continue; }   // the Shaders page's link
+    if (!row) {   // the Shaders page's link, or the Analog page's
+      r.label = set_table_ == kAnalogTable ? tr("COMPATIBLE CHEATS") : kShadersLink;
+      rows.push_back(r);
+      continue;
+    }
     const Setting& s = *row;
-    r.label = s.label;
+    // Upstream's tables are English marked for translation; the host's
+    // reasons and display_value's choices come translated already.
+    r.label = tr(s.label);
     r.enabled = host_->enabled(s);
     r.value = r.enabled ? display_value(s, host_->get(s.key)) : "--";
     rows.push_back(r);
     for (int k = 0; k < s.nchoices; ++k) value_w = std::max(value_w, font_->width(tiny, display_value(s, s.choices[k].value)));
     if (s.type == Setting::Type::Int || s.type == Setting::Type::Percent) {
       value_w = std::max(value_w, font_->width(tiny, display_value(s, std::to_string(s.hi))));
-      if (s.sentinel_label) value_w = std::max(value_w, font_->width(tiny, s.sentinel_label));
+      if (s.sentinel_label) value_w = std::max(value_w, font_->width(tiny, tr(s.sentinel_label)));
     }
   }
   const int sel = n > 0 ? std::clamp(set_row_[set_table_], 0, n - 1) : -1;
   std::vector<std::string> desc;
   const int w = p.canvas().w - m.u(m.padding * 2);
-  if (sel >= 0 && !setting_row(sel)) {
-    desc = wrap(tiny, "COLOUR, SCALING, FILTER, PATTERN, GLOW AND CURVE ONE BY ONE. A CHANGE MAKES THE PRESET CUSTOM", w, 2);
+  if (sel >= 0 && !setting_row(sel) && set_table_ == kAnalogTable) {
+    desc = wrap(tiny, tr("ENABLE ONE OF THIS ROM'S PATCHES, THEN SET ANALOG PATCH BELOW"), w, 2);
+  } else if (sel >= 0 && !setting_row(sel)) {
+    desc = wrap(tiny, "SCALING, FILTER, PATTERN, GLOW AND CURVE ONE BY ONE. A CHANGE MAKES THE PRESET CUSTOM", w, 2);
   } else if (sel >= 0) {
     const Setting& cur = *setting_row(sel);
     const char* why = host_->disabled_reason(cur);
-    const char* line = why && *why ? why : cur.note;
+    const char* line = why && *why ? why : cur.note ? tr(cur.note) : nullptr;
     // What it takes to see a change, as upstream's page says it.
     std::string when;
     if (host_->enabled(cur)) {
       if (slow_on_device(cur.key, host_->get(cur.key))) when = "SLOW ON THIS DEVICE";
-      else if (cur.flags & FlagRestart) when = "RESTART REQUIRED";
-      else if (cur.flags & FlagDeferred) when = "APPLIED WHEN THE MENU CLOSES";
+      else if (cur.flags & FlagRestart) when = tr("RESTART REQUIRED");
+      else if (cur.flags & FlagDeferred) when = tr("APPLIED WHEN THE MENU CLOSES");
       if (!when.empty() && set_table_ == 3)
         if (const char* src = host_->user_settings_note()) { when += " - "; when += src; }
     }
     if (line && *line) desc = wrap(tiny, line, w, 2);
     if (!when.empty()) desc.push_back(when);
   }
-  draw_list(p, m, kSettingsTitles[std::clamp(set_table_, 0, kShaderTable)], rows, sel, set_top_[set_table_], desc, value_w);
+  draw_list(p, m, kSettingsTitles[std::clamp(set_table_, 0, kAnalogTable)], rows, sel, set_top_[set_table_], desc, value_w);
 }
 
 void MinUiMenu::draw_controls(Painter& p, const Metrics& m) const {
   const std::vector<int> shown = control_rows();
   const int n = static_cast<int>(shown.size());
-  const int sel = n > 0 ? std::clamp(bind_row_, 0, n - 1) : -1;
+  const int sel = std::clamp(bind_row_, 0, n);
   const bool listening = host_->capturing();
   std::vector<Row> rows;
   for (int i = 0; i < n; ++i) {
@@ -1399,8 +1477,15 @@ void MinUiMenu::draw_controls(Painter& p, const Metrics& m) const {
     r.value = i == sel && listening ? "Press any..." : (value.empty() || value == "none" ? "--" : value);
     rows.push_back(r);
   }
+  // STYLUS SPEED, in both columns as upstream's page has it.
+  Row speed;
+  speed.label = tr("STYLUS SPEED");
+  const std::string px = host_->get("pad.stylus_speed");
+  speed.value = (px.empty() ? std::string("4.0") : px) + " PX/F";
+  rows.push_back(speed);
   std::vector<std::string> desc;
-  if (listening) desc.push_back("Press the control to bind, or Escape to cancel");
+  if (sel == n) desc.push_back("Left/Right: how fast a stick moves the stylus");
+  else if (listening) desc.push_back("Press the control to bind, or Escape to cancel");
   else if (reset_armed_) desc.push_back("X again resets the whole column");
   else desc.push_back("A Bind   Y Clear   X Defaults");
   const std::vector<std::string> clash = host_->collisions();
@@ -1493,16 +1578,16 @@ bool MinUiMenu::slow_on_device(const char* key, const std::string& value) {
 }
 
 std::string MinUiMenu::setting_notice(const char* key, const std::string& value) {
-  for (const Setting* t : {kEmuSettings, kVideoSettings, kLayoutSettings, kUserSettings, kShaderSettings})
+  for (const Setting* t : {kEmuSettings, kVideoSettings, kLayoutSettings, kUserSettings, kShaderSettings, kAnalogSettings})
     for (int i = 0, n = settings_count(t); i < n; ++i)
-      if (std::strcmp(t[i].key, key) == 0) return std::string(t[i].label) + ": " + display_value(t[i], value);
+      if (std::strcmp(t[i].key, key) == 0) return std::string(tr(t[i].label)) + ": " + display_value(t[i], value);
   return value;
 }
 
 void MinUiMenu::draw_cheats(Painter& p, const Metrics& m) const {
   std::vector<Row> rows;
   size_t on = 0;
-  if (codes_) for (const cheat::Code& c : *codes_) if (c.enabled) ++on;
+  if (codes_) for (const cheat::Code& c : *codes_) if (c.enabled && c.analog == cheats_analog_) ++on;
   for (const Line& l : lines_) {
     Row r;
     if (l.kind == Line::Heading) {
@@ -1517,7 +1602,8 @@ void MinUiMenu::draw_cheats(Painter& p, const Metrics& m) const {
     rows.push_back(r);
   }
   const bool any = !lines_.empty() && lines_[static_cast<size_t>(std::clamp(cheat_row_, 0, static_cast<int>(lines_.size()) - 1))].kind == Line::Toggle;
-  const std::string title = on ? "Cheats  " + std::to_string(on) + " on" : std::string("Cheats");
+  const std::string name = cheats_analog_ ? "Analog Cheats" : "Cheats";
+  const std::string title = on ? name + "  " + std::to_string(on) + " on" : name;
   std::vector<std::string> desc;
   if (lines_.empty()) desc.push_back("No cheats for this game");
   draw_list(p, m, title, rows, any ? cheat_row_ : -1, cheat_top_, desc);
@@ -1586,48 +1672,198 @@ void MinUiMenu::draw_slots(Painter& p, const Metrics& m) const {
   draw_list(p, m, "Manage Save Slots", rows, slots_row_, slots_top_, desc);
 }
 
-void MinUiMenu::draw_text_edit(Painter& p, const Metrics& m) const {
+// The keyboard as a grid of keys under the field, the way upstream's page
+// lays it out, in the option lists' colours: the field in an option row's
+// pill, the key under the cursor in the selected pill, and minarch's button
+// pills along the bottom.
+void MinUiMenu::draw_keyboard(Painter& p, const Metrics& m) const {
   const Canvas& c = p.canvas();
   p.clear(theme_.nextui ? theme_.color[6] : kBlack);
   const int ow = draw_hardware(p, m);
   draw_title(p, m, edit_label_, c.w - m.u(m.padding * 2) - (ow ? ow + m.u(m.padding) : 0));
 
-  // A long field wraps over two lines, as the console's own settings do.
-  const int cols = std::max(1, edit_max_ > kEditCols ? (edit_max_ + 1) / 2 : edit_max_);
-  const int lines = (std::max(1, edit_max_) + cols - 1) / cols;
-  int px = m.u(Metrics::FONT_LARGE);
-  int cell = font_->width(px, "W") + m.u(4);
-  while (px > 6 && cols * cell > c.w - m.u(m.padding * 2)) {
-    --px;
-    cell = font_->width(px, "W") + m.u(4);
-  }
-  const int lh = font_->line_height(px), row_h = lh + m.u(8);
-  const int x0 = (c.w - cols * cell) / 2;
-  const int y0 = (c.h - lines * row_h) / 2 - m.u(10);
-  for (int i = 0; i < static_cast<int>(edit_buf_.size()); ++i) {
-    const int cx = x0 + (i % cols) * cell, cy = y0 + (i / cols) * row_h;
-    const bool at = i == edit_pos_;
-    if (at) p.rounded(cx, cy, cell, row_h, m.u(6), theme_.selected_pill());
-    // A password shows only the character being chosen. A space is not
-    // masked: it is a slot nothing was chosen for, not a character.
-    const char ch = edit_buf_[static_cast<size_t>(i)];
-    const bool mask = edit_dest_ == EditDest::CheevosPassword && !at && ch != ' ';
-    const std::string one(1, mask ? '*' : ch);
-    font_->draw(p, cx + (cell - font_->width(px, one)) / 2, cy + (row_h - lh) / 2, px,
-                at ? theme_.selected_text() : theme_.text(), one, true);
-  }
-  const int small = m.u(Metrics::FONT_SMALL);
-  const std::string set = kCharTableNames[edit_table_];
-  font_->draw(p, (c.w - font_->width(small, set)) / 2, y0 + lines * row_h + m.u(8), small, kGray, set);
+  const int pad = m.u(m.padding), gap = m.u(4);
+  const int tiny = m.u(Metrics::FONT_TINY), small = m.u(Metrics::FONT_SMALL), leading = m.u(12);
+  const bool spaces = edit_dest_ == EditDest::Setting;
 
-  const int tiny = m.u(Metrics::FONT_TINY), leading = m.u(12);
-  const char* const help[] = {"Up/Down: letter   L/R: letter set", "Left/Right: move   A: done   B: cancel"};
-  int y = c.h - m.u(m.padding) - 2 * leading;
-  for (const char* line : help) {
-    const std::string shown = font_->fit(tiny, line, c.w - m.u(m.padding * 2));
-    font_->draw(p, (c.w - font_->width(tiny, shown)) / 2, y, tiny, theme_.hint_text(), shown);
-    y += leading;
+  // The pills along the bottom, and what does not fit in them on the line above.
+  using Pairs = std::vector<std::pair<std::string, std::string>>;
+  const Pairs right = {{"B", "BACK"}, {"START", "DONE"}};
+  Pairs left = {{"Y", "DELETE"}};
+  if (spaces) left.push_back({"X", "SPACE"});
+  const bool both = buttons_width(m, left) + buttons_width(m, right) + 3 * pad <= c.w;
+  draw_buttons(p, m, right, true);
+  if (both) draw_buttons(p, m, left, false);
+  // L goes between the cases, and from the symbols back to lowercase.
+  std::vector<std::string> help = {std::string("A: type   L: ") + (kb_layer_ == 0 ? "capitals" : "lowercase") +
+                                   "   R: " + (kb_layer_ == 2 ? "letters" : "symbols")};
+  if (!both) help.insert(help.begin(), spaces ? "Y: delete   X: space" : "Y: delete");
+  const int help_y = c.h - pad - m.u(Metrics::PILL_SIZE) - gap - static_cast<int>(help.size()) * leading;
+  for (size_t i = 0; i < help.size(); ++i) {
+    const std::string shown = font_->fit(tiny, help[i], c.w - 2 * pad);
+    font_->draw(p, (c.w - font_->width(tiny, shown)) / 2, help_y + static_cast<int>(i) * leading, tiny, theme_.hint_text(), shown);
   }
+
+  // The keys' size: as wide as the panel allows, no taller than wide, and
+  // never so large the grid looks like a different page.
+  const int field_y = pad + m.u(Metrics::PILL_SIZE) + gap;
+  const int field_h = m.u(Metrics::PILL_SIZE);
+  const int layer_h = font_->line_height(small) + gap;
+  const int grid_top = field_y + field_h + 2 * gap;
+  const int grid_h = help_y - gap - layer_h - grid_top;
+  const int key = std::max(1, std::min({(c.w - 2 * pad) / kKbCols, grid_h / kKbRows, m.u(Metrics::PILL_SIZE + 6)}));
+  const int grid_w = key * kKbCols;
+  const int gx = (c.w - grid_w) / 2;
+
+  // The field: the text's tail when it outgrows the box, a cursor after it,
+  // and how much of the field is used at the right.
+  p.rounded(gx, field_y, grid_w, field_h, field_h / 2, theme_.option_row());
+  const int big = m.u(Metrics::FONT_MEDIUM), op = m.u(Metrics::OPTION_PADDING);
+  const std::string count = std::to_string(kb_text_.size()) + "/" + std::to_string(edit_max_);
+  const int count_w = font_->width(tiny, count);
+  font_->draw(p, gx + grid_w - op - count_w, field_y + (field_h - font_->line_height(tiny)) / 2, tiny, kGray, count);
+  const int text_w = std::max(0, grid_w - 3 * op - count_w - m.u(8));
+  std::string shown = keyboard_field();
+  while (!shown.empty() && font_->width(big, shown) > text_w) shown.erase(0, 1);
+  const int tx = gx + op, ty = field_y + (field_h - font_->line_height(big)) / 2;
+  const int end = font_->draw(p, tx, ty, big, theme_.text(), shown, true);
+  p.fill(end + m.u(1), ty, std::max(1, m.u(1)), font_->line_height(big), theme_.text());
+
+  // The grid. A blank key on the symbol layer is drawn as a key with nothing on it.
+  const int glyph = std::max(6, std::min(m.u(Metrics::FONT_LARGE), key * 2 / 3));
+  const int inset = std::max(1, m.u(1));
+  for (int r = 0; r < kKbRows; ++r)
+    for (int col = 0; col < kKbCols; ++col) {
+      const int x = gx + col * key, y = grid_top + r * key;
+      const bool at = r == kb_row_ && col == kb_col_;
+      p.rounded(x + inset, y + inset, key - 2 * inset, key - 2 * inset, key / 5, at ? theme_.selected_pill() : theme_.option_row());
+      const std::string one(1, kKbLayer[kb_layer_][r][col]);
+      if (one == " ") continue;
+      font_->draw(p, x + (key - font_->width(glyph, one)) / 2, y + (key - font_->line_height(glyph)) / 2, glyph,
+                  at ? theme_.selected_text() : theme_.text(), one, true);
+    }
+  const std::string layer = kKbLayerNames[kb_layer_];
+  font_->draw(p, (c.w - font_->width(small, layer)) / 2, grid_top + kKbRows * key + gap, small, kGray, layer);
+}
+
+// ---------------------------------------------------------------------------
+// The pickers before a game starts
+
+namespace {
+
+bool same_look(const Theme& a, const Theme& b) {
+  return a.nextui == b.nextui && a.font == b.font && std::equal(std::begin(a.color), std::end(a.color), std::begin(b.color));
+}
+
+} // namespace
+
+bool minui_draw_picker(const Canvas& d, const char* title, const char* note, const std::vector<std::string>& rows,
+                       int selected, bool remember, const char* remember_label, const char* hint, u32 marquee_ms) {
+  if (d.w <= 0 || d.h <= 0 || !d.px) return false;
+  // The look as the menu will read it, kept with its font between frames;
+  // read again each frame only to notice it changed, which a test does.
+  static Theme theme;
+  static std::unique_ptr<Font> font;
+  const Theme now = Theme::from_env();
+  if (!font || !same_look(now, theme)) {
+    theme = now;
+    font = std::make_unique<Font>();
+    if (!theme.font.empty()) font->load(theme.font);
+  }
+  Painter p(d);
+  const Metrics m = Metrics::for_canvas(d.w, d.h);
+  p.clear(theme.nextui ? theme.color[6] : kBlack);
+
+  const int pad = m.u(m.padding), gap = m.u(4), leading = m.u(12);
+  const int large = m.u(Metrics::FONT_LARGE), small = m.u(Metrics::FONT_SMALL), tiny = m.u(Metrics::FONT_TINY);
+  const int bp = m.u(Metrics::BUTTON_PADDING), op = m.u(Metrics::OPTION_PADDING);
+  const int pill = m.u(Metrics::PILL_SIZE), row_h = m.u(Metrics::BUTTON_SIZE);
+
+  // The title in its pill, as the menu's pages have theirs.
+  const std::string t = title ? title : "";
+  const int title_max = d.w - 2 * pad;
+  if (title_max > 2 * bp) {
+    const std::string shown = font->fit(large, t, title_max - 2 * bp);
+    const int w = std::min(title_max, font->width(large, shown) + 2 * bp);
+    p.pill(pad, pad, w, pill, theme.title_pill());
+    font->draw(p, pad + bp, pad + (pill - font->line_height(large)) / 2, large, theme.title_text(), shown);
+  }
+
+  // The hint at the foot, the switch above it, the note under the title,
+  // and the choices in what is left.
+  int y = pad + pill + gap;
+  if (note && *note) {
+    const std::string shown = font->fit(small, note, d.w - 2 * pad);
+    font->draw(p, (d.w - font->width(small, shown)) / 2, y, small, kGray, shown);
+    y += font->line_height(small) + gap;
+  }
+  const int hint_y = d.h - pad - leading;
+  const int n = static_cast<int>(rows.size());
+  // The switch goes a gap under the last choice, or at the foot when the
+  // choices need the room and scroll.
+  const int lowest = hint_y - gap - row_h;
+  const int visible = std::max(1, (lowest - 2 * gap - y) / row_h);
+  const int top = selected < n ? std::max(0, selected - visible + 1) : std::max(0, n - visible);
+  const int toggle_y = std::min(lowest, y + std::min(n, visible) * row_h + 2 * gap);
+
+  const std::string on_off = remember ? "On" : "Off";
+  const std::string toggle = remember_label ? remember_label : "";
+  int mw = font->width(small, toggle) + font->width(tiny, on_off) + 4 * op;
+  for (const std::string& r : rows) mw = std::max(mw, font->width(small, r) + 2 * op);
+  mw = std::min(mw, d.w - 2 * pad);
+  const int ox = (d.w - mw) / 2;
+  const int text_y = (row_h - font->line_height(small)) / 2;
+
+  bool moving = false;
+  for (int j = 0; j < visible && top + j < n; ++j) {
+    const std::string& name = rows[static_cast<size_t>(top + j)];
+    const int ry = y + j * row_h;
+    const int avail = mw - 2 * op;
+    const int overflow = font->width(small, name) - avail;
+    if (top + j != selected) {
+      font->draw(p, ox + op, ry + text_y, small, theme.text(), font->fit(small, name, avail));
+      continue;
+    }
+    p.pill(ox, ry, mw, row_h, theme.option_row());
+    if (overflow <= 0) {
+      p.pill(ox, ry, font->width(small, name) + 2 * op, row_h, theme.selected_pill());
+      font->draw(p, ox + op, ry + text_y, small, theme.selected_text(), name);
+      continue;
+    }
+    // Too long for the row: it runs sideways inside the pill, as upstream's does.
+    moving = true;
+    p.pill(ox, ry, mw, row_h, theme.selected_pill());
+    const int shift = marquee_px(overflow, marquee_ms);
+    if (font->loaded()) {
+      const Clip before = p.clip();
+      Clip k;
+      k.x0 = ox + op;
+      k.x1 = ox + mw - op;
+      p.set_clip(k);
+      font->draw(p, ox + op - shift, ry + text_y, small, theme.selected_text(), name);
+      p.set_clip(before);
+    } else {
+      // The bitmap font writes past a clip, so it scrolls a character at a time instead.
+      size_t cut = 0;
+      while (cut < name.size() && font->width(small, name.substr(0, cut + 1)) <= shift) ++cut;
+      font->draw(p, ox + op, ry + text_y, small, theme.selected_text(), font->fit(small, name.substr(cut), avail));
+    }
+  }
+
+  // "Don't ask again", an On/Off row of its own like the menu's switches.
+  const bool at = selected == n;
+  const int vw = font->width(tiny, on_off);
+  const std::string label = font->fit(small, toggle, std::max(0, mw - 3 * op - vw));
+  if (at) {
+    p.pill(ox, toggle_y, mw, row_h, theme.option_row());
+    p.pill(ox, toggle_y, font->width(small, label) + 2 * op, row_h, theme.selected_pill());
+  }
+  font->draw(p, ox + op, toggle_y + text_y, small, at ? theme.selected_text() : theme.text(), label);
+  font->draw(p, ox + mw - vw - op, toggle_y + (row_h - font->line_height(tiny)) / 2, tiny, at ? kWhite : theme.text(), on_off);
+
+  const std::string h = font->fit(tiny, hint ? hint : "", d.w - 2 * pad);
+  font->draw(p, (d.w - font->width(tiny, h)) / 2, hint_y, tiny, theme.hint_text(), h);
+  return moving;
 }
 
 } // namespace ds::sdl

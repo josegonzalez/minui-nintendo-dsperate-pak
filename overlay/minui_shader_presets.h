@@ -9,13 +9,16 @@
 // adds no link input. What each one does is minui_shader.cpp's and
 // minui_resample.cpp's business; README.md lists where each comes from.
 #pragma once
+#include "frontend/i18n/i18n.h"
 #include "frontend/sdl/settings.h"
 
 namespace ds::sdl::shader {
 
-// In the order of the arrays below.
+// In the order of the arrays below. COLOUR is upstream's row (video.colour on
+// Visual FX), with these as its choices: off, nds and nds_lite first, as
+// upstream lists them, under upstream's labels.
 enum class Colour : u8 {
-  Off, Nds, NaturalVision, NdsNaturalVision, DsClassic, DsLite, Natural, Vivid, Bold, Gba,
+  Off, Nds, NdsLite, NaturalVision, NdsNaturalVision, DsClassic, Natural, Vivid, Bold, Gba,
   WarmPaper, CoolCrisp, PocketGreen, Amber, Count
 };
 // How the picture is resampled to the panel: nearest, or one of these.
@@ -35,12 +38,12 @@ enum class Glow : u8 { Auto, Off, Glow, Bloom, Halation, Count };
 enum class Curve : u8 { Off, Barrel, Count };
 
 inline constexpr Choice kColours[] = {
-  {"off", "OFF"},
-  {"nds", "NDS"},
+  {"off", N_("OFF")},
+  {"nds", N_("DS")},
+  {"nds_lite", N_("DS LITE")},
   {"natural_vision", "NAT. VISION"},
   {"nds_natural_vision", "NDS+NAT. VIS"},
   {"ds_classic", "DS CLASSIC"},
-  {"ds_lite", "DS LITE"},
   {"natural", "NATURAL"},
   {"vivid", "VIVID"},
   {"bold", "BOLD"},
@@ -145,7 +148,7 @@ inline constexpr Preset kPresetTable[] = {
   {"amber", "AMBER", Colour::Amber, Scaling::Off, Filter::Off, Pattern::Off, Glow::Off, Curve::Off},
   {"soft_lcd_grid", "SOFT GRID", Colour::Off, Scaling::Off, Filter::Off, Pattern::SoftGrid, Glow::Off, Curve::Off},
   {"ds_classic", "DS CLASSIC", Colour::DsClassic, Scaling::Off, Filter::Off, Pattern::DsClassic, Glow::Off, Curve::Off},
-  {"ds_lite", "DS LITE", Colour::DsLite, Scaling::Off, Filter::Off, Pattern::DsLite, Glow::Off, Curve::Off},
+  {"ds_lite", "DS LITE", Colour::NdsLite, Scaling::Off, Filter::Off, Pattern::DsLite, Glow::Off, Curve::Off},
   {"natural_glow", "NAT. GLOW", Colour::Natural, Scaling::Off, Filter::Off, Pattern::Off, Glow::Glow, Curve::Off},
   {"vivid_lcd", "VIVID LCD", Colour::Vivid, Scaling::Off, Filter::Off, Pattern::RgbStripes, Glow::Off, Curve::Off},
   {"natural_smooth", "NAT. SMOOTH", Colour::Natural, Scaling::Off, Filter::Off, Pattern::Off, Glow::Off, Curve::Off},

@@ -116,6 +116,17 @@ struct FakeCheevos final : ds::sdl::CheevosHost {
   void set_option(Option o, bool on) override { opts[static_cast<int>(o)] = on; }
 };
 
+struct FakeWifi final : ds::sdl::WifiHost {
+  int scans = 0;
+  State state() const override { return State::Idle; }
+  u32 revision() const override { return 0; }
+  std::string status() const override { return "NOT CONNECTED"; }
+  int count() const override { return 0; }
+  Network network(int) const override { return {}; }
+  void scan() override { ++scans; }
+  void join(const Network&, const std::string&) override {}
+};
+
 // A note, an ordinary group and an exclusive one, as upstream's test uses.
 struct Cheats {
   std::vector<ds::cheat::Code> codes;
@@ -140,7 +151,7 @@ struct Cheats {
 };
 
 // Options rows with a settings host, cheats and achievements, in order.
-enum OptRow { kEmulation, kVisualFx, kLayout, kControls, kDsOptions, kCheatsRow, kAchievements, kSlots, kSaveChanges, kReset };
+enum OptRow { kEmulation, kVisualFx, kLayout, kControls, kAnalog, kDsOptions, kCheatsRow, kAchievements, kSlots, kSaveChanges, kReset };
 
 // To the row'th Options entry from a freshly opened menu with a settings
 // host: Options is the fourth root row (Continue, Save, Load, Options, Quit).
@@ -180,6 +191,16 @@ void exercise(M& m, FakeHost& h, FakeCheevos& c, Cheats& k, std::vector<Menu::Ga
   m.set_games(&games);
   m.set_settings_host(&h);
   m.set_cheevos_host(&c);
+  m.set_console_rows(false, 0);
+  m.set_quit_powers_off(false);
+  // OSperate's Wi-Fi page is upstream's, raised and closed like the game list.
+  FakeWifi wifi;
+  m.set_wifi_host(&wifi);
+  m.open_wifi();
+  CHECK(m.open());
+  CHECK(wifi.scans == 1);
+  m.set_open(false);
+  CHECK(!m.open());
   m.set_network_session(false);
   for (int i = 0; i <= Menu::kAutoSlot; ++i) m.set_slot_used(i, false);
   m.set_slot_notice(nullptr);
@@ -300,13 +321,13 @@ void test_network_session() {
   m.input(press(B::BTN_B));
   m.input(press(B::BTN_DOWN));
   CHECK(m.input(press(B::BTN_A)) == Menu::Result::Quit);
-  // Options: the five settings pages and the save switch, nothing else.
+  // Options: the six settings pages and the save switch, nothing else.
   m.set_open(true);
   m.input(press(B::BTN_DOWN));
   m.input(press(B::BTN_A));
-  for (int i = 0; i < 5; ++i) m.input(press(B::BTN_DOWN));
+  for (int i = 0; i < 6; ++i) m.input(press(B::BTN_DOWN));
   m.input(press(B::BTN_RIGHT));
-  CHECK(h.per_game);                                                 // the sixth is Save Changes
+  CHECK(h.per_game);                                                 // the seventh is Save Changes
   m.input(press(B::BTN_DOWN));
   m.input(press(B::BTN_A));
   CHECK(m.page() == Page::Settings);                                 // ... and it wraps to Emulation
@@ -329,7 +350,7 @@ void test_options_pages() {
   m.set_cheats(&k.codes, &k.groups);
   const struct { int row; Page page; } kPages[] = {
     {kEmulation, Page::Settings}, {kVisualFx, Page::Settings}, {kLayout, Page::Settings},
-    {kControls, Page::Controls}, {kDsOptions, Page::Settings}, {kCheatsRow, Page::Cheats},
+    {kControls, Page::Controls}, {kAnalog, Page::Settings}, {kDsOptions, Page::Settings}, {kCheatsRow, Page::Cheats},
     {kAchievements, Page::CheevosAccount}, {kSlots, Page::Slots},
   };
   for (const auto& p : kPages) {
@@ -359,10 +380,10 @@ void test_options_hide_what_is_absent() {
   std::vector<ds::cheat::Code> none;
   std::vector<ds::cheat::Group> no_groups;
   m.set_cheats(&none, &no_groups);
-  // Emulation .. DS Options, Manage Save Slots, Reset Game: seven rows.
-  to_options(m, 6);
+  // Emulation .. DS Options, Manage Save Slots, Reset Game: eight rows.
+  to_options(m, 7);
   CHECK(m.input(press(B::BTN_A)) == Menu::Result::Reset);
-  to_options(m, 7);                                                  // wraps to Emulation
+  to_options(m, 8);                                                  // wraps to Emulation
   m.input(press(B::BTN_A));
   CHECK(m.page() == Page::Settings);
   // Without a settings host, only the slot page and reset remain.
@@ -394,11 +415,12 @@ void to_shaders(MinUiMenu& m) {
 // upstream adds appears here without a change. Right steps the row under the
 // cursor; down past the last wraps to the first, as minarch's lists do. The
 // pak's Shaders page walks its own table the same way, and Visual FX's link
-// to it is passed over.
+// to it is passed over. Hidden rows are not there to step.
 void test_settings_walk_upstream_tables() {
-  const ds::sdl::Setting* tables[] = {ds::sdl::kEmuSettings, ds::sdl::kVideoSettings, ds::sdl::kLayoutSettings, ds::sdl::kUserSettings, ds::sdl::kShaderSettings};
-  const int rows[] = {kEmulation, kVisualFx, kLayout, kDsOptions, -1};
-  for (int t = 0; t < 5; ++t) {
+  const ds::sdl::Setting* tables[] = {ds::sdl::kEmuSettings, ds::sdl::kVideoSettings, ds::sdl::kLayoutSettings,
+                                      ds::sdl::kUserSettings, ds::sdl::kShaderSettings, ds::sdl::kAnalogSettings};
+  const int rows[] = {kEmulation, kVisualFx, kLayout, kDsOptions, -1, kAnalog};
+  for (int t = 0; t < 6; ++t) {
     FakeHost h;
     MinUiMenu m(true);
     m.set_settings_host(&h);
@@ -410,12 +432,14 @@ void test_settings_walk_upstream_tables() {
     CHECK(m.page() == Page::Settings);
     const int n = ds::sdl::settings_count(tables[t]);
     CHECK(n > 0);
+    const ds::sdl::Setting* first = nullptr;
     for (int i = 0; i < n; ++i) {
-      if (tables[t] == ds::sdl::kVideoSettings && i == shaders_link_row()) m.input(press(B::BTN_DOWN));
       const ds::sdl::Setting& s = tables[t][i];
+      if (m.row_hidden(s)) continue;
+      if (!first) first = &s;
+      const size_t before = h.writes.size();
+      const std::string cur = h.get(s.key);
       if (s.type != ds::sdl::Setting::Type::Text) {
-        const size_t before = h.writes.size();
-        const std::string cur = h.get(s.key);
         m.input(press(B::BTN_RIGHT));
         // A row whose next value is the one it has writes nothing, as upstream.
         if (ds::sdl::step_value(s, cur, +1, h) != cur) {
@@ -424,13 +448,14 @@ void test_settings_walk_upstream_tables() {
         }
       }
       m.input(press(B::BTN_DOWN));
+      if (tables[t] == ds::sdl::kVideoSettings && !std::strcmp(s.key, "video.preset")) m.input(press(B::BTN_DOWN));
     }
     // Back on the first row.
-    const ds::sdl::Setting& first = tables[t][0];
-    if (first.type != ds::sdl::Setting::Type::Text) {
-      const std::string cur = h.get(first.key);
+    CHECK(first != nullptr);
+    if (first->type != ds::sdl::Setting::Type::Text) {
+      const std::string cur = h.get(first->key);
       m.input(press(B::BTN_LEFT));
-      if (ds::sdl::step_value(first, cur, -1, h) != cur) CHECK(h.writes.back() == first.key);
+      if (ds::sdl::step_value(*first, cur, -1, h) != cur) CHECK(h.writes.back() == first->key);
     }
   }
 }
@@ -439,7 +464,9 @@ void test_settings_walk_upstream_tables() {
 // never steps -- upstream's rule.
 void test_disabled_setting_does_not_step() {
   FakeHost h;
-  h.off[ds::sdl::kEmuSettings[0].key] = true;
+  // MENU LANGUAGE is hidden; FRAMESKIP is the first row the page shows.
+  CHECK(!std::strcmp(ds::sdl::kEmuSettings[1].key, "emu.frameskip"));
+  h.off["emu.frameskip"] = true;
   MinUiMenu m(true);
   m.set_settings_host(&h);
   to_options(m, kEmulation);
@@ -499,10 +526,15 @@ void test_controls() {
   h.pending = "a";
   m.update(0, 0, 10);
   CHECK(h.kv["pad.k0"] == "a");
-  // A shrinking list never leaves the cursor past its end.
+  // A shrinking list never leaves the cursor past its end: it lands on
+  // STYLUS SPEED, which Clear leaves alone, and the last binding is above.
   for (int i = 0; i < 3; ++i) m.input(press(B::BTN_DOWN));
   h.rows = 2;
   m.input(0);
+  const size_t before = h.writes.size();
+  m.input(press(B::BTN_Y));
+  CHECK(h.writes.size() == before);
+  m.input(press(B::BTN_UP));
   m.input(press(B::BTN_Y));
   CHECK(h.kv["pad.k1"] == "none");
 }
@@ -550,6 +582,7 @@ void test_controls_hides_shortcuts() {
   m.face_presses(1u << 2);                                           // clear
   m.input(0);
   CHECK(h.kv["pad.b"] == "none");
+  m.input(press(B::BTN_DOWN));                                       // STYLUS SPEED
   m.input(press(B::BTN_DOWN));                                       // wraps to the top
   m.face_presses(1u << 2);
   m.input(0);
@@ -614,24 +647,28 @@ void test_achievements() {
   m.input(press(B::BTN_A));
   CHECK(m.page() == Page::CheevosAccount);
   m.input(press(B::BTN_A));                                          // Sign In
-  CHECK(m.page() == Page::TextEdit);
-  m.input(press(B::BTN_UP));
-  m.input(press(B::BTN_RIGHT));                                      // a skipped slot ...
+  CHECK(m.page() == Page::Keyboard);
+  m.input(press(B::BTN_L));                                          // capitals
+  m.input(press(B::BTN_A));                                          // Q
+  m.input(press(B::BTN_X));                                          // a credential takes no space
   m.input(press(B::BTN_RIGHT));
-  m.input(press(B::BTN_UP));
-  m.input(press(B::BTN_A));                                          // the username
-  CHECK(m.page() == Page::TextEdit);                                 // straight on to the password
-  m.input(press(B::BTN_UP));
+  m.input(press(B::BTN_A));                                          // W
+  m.input(press(B::BTN_START));                                      // the username
+  CHECK(m.page() == Page::Keyboard);                                 // straight on to the password
+  CHECK(m.keyboard_field().empty());
   m.input(press(B::BTN_A));
+  m.input(press(B::BTN_START));
   CHECK(m.page() == Page::CheevosAccount);
   CHECK(c.sign_ins.size() == 1);
-  CHECK(c.sign_ins[0].first == "AA");                                // ... which is dropped
-  CHECK(c.sign_ins[0].second == "A");
+  CHECK(c.sign_ins[0].first == "QW");
+  CHECK(c.sign_ins[0].second == "q");
   // Cancelling sends nothing.
   m.input(press(B::BTN_A));
-  m.input(press(B::BTN_UP));
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_START));
   m.input(press(B::BTN_A));
   m.input(press(B::BTN_B));
+  CHECK(m.page() == Page::CheevosAccount);
   CHECK(c.sign_ins.size() == 1);
   // The switches toggle in place.
   m.input(press(B::BTN_DOWN));                                       // Unlock Notices
@@ -651,8 +688,10 @@ void test_achievements() {
   CHECK(c.signed_out_calls == 1);
 }
 
-// The name editor edits within the field's length and writes only on A.
-void test_text_editor() {
+// The keyboard, upstream's grid: A types the key under the cursor, Y
+// deletes, X is a space, L switches case and R the symbols, START writes and
+// B leaves with nothing written. A field keeps no more than its row allows.
+void test_keyboard() {
   FakeHost h;
   h.kv["user.nickname"] = "AB";
   MinUiMenu m(true);
@@ -661,21 +700,259 @@ void test_text_editor() {
   m.input(press(B::BTN_A));
   CHECK(std::strcmp(ds::sdl::kUserSettings[0].key, "user.nickname") == 0);
   m.input(press(B::BTN_A));
-  CHECK(m.page() == Page::TextEdit);
+  CHECK(m.page() == Page::Keyboard);
+  CHECK(m.keyboard_field() == "AB");
   CHECK(h.writes.empty());
+  m.input(press(B::BTN_A));                                          // all capitals so far: on in capitals, Q
+  CHECK(m.keyboard_field() == "ABQ");
+  m.input(press(B::BTN_Y));
+  m.input(press(B::BTN_X));
+  m.input(press(B::BTN_L));                                          // lowercase
+  m.input(press(B::BTN_A));
+  CHECK(m.keyboard_field() == "AB q");
+  m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_R));                                          // symbols: ? where a was
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_LEFT));                                       // wraps to the row's end: |
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_A));                                          // a blank key types nothing
+  CHECK(m.keyboard_field() == "AB q?|");
+  m.input(press(B::BTN_R));                                          // R again: back to letters
   m.input(press(B::BTN_UP));
+  m.input(press(B::BTN_UP));
+  m.input(press(B::BTN_RIGHT));                                      // wraps to the row's start
+  m.input(press(B::BTN_RIGHT));
+  m.input(press(B::BTN_A));                                          // w, on the lowercase layer
+  CHECK(m.keyboard_field() == "AB q?|w");
+  CHECK(h.writes.empty());
+  m.input(press(B::BTN_START));
+  CHECK(m.page() == Page::Settings);
+  CHECK(h.kv["user.nickname"] == "AB q?|w");
+  // B leaves with nothing written.
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_Y));
+  m.input(press(B::BTN_Y));
   m.input(press(B::BTN_B));
-  CHECK(h.kv["user.nickname"] == "AB");
+  CHECK(m.page() == Page::Settings);
+  CHECK(h.kv["user.nickname"] == "AB q?|w");
+  CHECK(m.keyboard_field().empty());
+  // The row's length is the most it takes.
+  const size_t max = static_cast<size_t>(ds::sdl::kUserSettings[0].lo);
   m.input(press(B::BTN_A));
-  m.input(press(B::BTN_UP));
+  for (int i = 0; i < 30; ++i) m.input(press(B::BTN_A));
+  CHECK(m.keyboard_field().size() == max);
+  m.input(press(B::BTN_X));
+  CHECK(m.keyboard_field().size() == max);
+  m.input(press(B::BTN_START));
+  CHECK(h.kv["user.nickname"].size() == max);
+  // Trailing spaces are not kept; an emptied field is written empty.
   m.input(press(B::BTN_A));
-  CHECK(h.kv["user.nickname"] == "BB");
+  for (size_t i = 0; i < max; ++i) m.input(press(B::BTN_Y));
+  m.input(press(B::BTN_X));
+  m.input(press(B::BTN_X));
+  m.input(press(B::BTN_START));
+  CHECK(h.kv["user.nickname"].empty());
+  // A field with nothing in it opens on the row's default.
+  h.kv.erase("user.nickname");
   m.input(press(B::BTN_A));
-  for (int i = 0; i < 40; ++i) m.input(press(B::BTN_RIGHT));
-  for (int i = 0; i < 40; ++i) m.input(press(B::BTN_UP));
-  for (int i = 0; i < 8; ++i) m.input(press(B::BTN_L));
+  CHECK(m.keyboard_field() == ds::sdl::kUserSettings[0].def);
+  m.input(press(B::BTN_B));
+}
+
+// A password shows only the character just typed; the username in the clear.
+void test_keyboard_password() {
+  FakeHost h;
+  FakeCheevos c;
+  MinUiMenu m(true);
+  m.set_settings_host(&h);
+  m.set_cheevos_host(&c);
+  to_options(m, kAchievements - 1);                                  // no cheats: Achievements moves up
   m.input(press(B::BTN_A));
-  CHECK(h.kv["user.nickname"].size() <= static_cast<size_t>(ds::sdl::kUserSettings[0].lo));
+  CHECK(m.page() == Page::CheevosAccount);
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_RIGHT));
+  m.input(press(B::BTN_A));
+  CHECK(m.keyboard_field() == "qw");
+  m.input(press(B::BTN_START));
+  for (int i = 0; i < 3; ++i) { m.input(press(B::BTN_A)); m.input(press(B::BTN_RIGHT)); }
+  CHECK(m.keyboard_field() == "**e");
+  m.input(press(B::BTN_Y));
+  CHECK(m.keyboard_field() == "*w");
+  draw_everywhere(m, "the keyboard, a password");
+  m.input(press(B::BTN_START));
+  CHECK(c.sign_ins.size() == 1);
+  CHECK(c.sign_ins[0].first == "qw");
+  CHECK(c.sign_ins[0].second == "qw");
+  CHECK(m.keyboard_field().empty());
+}
+
+// The analog patches are the Analog page's, behind upstream's COMPATIBLE
+// CHEATS row, and not on the Cheats page; with nothing but analog codes
+// there is no Cheats row at all.
+void test_analog_page() {
+  FakeHost h;
+  Cheats k;
+  for (const char* name : {"Analog stick (CPAD)", "Analog Nub (CPAD)"}) {
+    ds::cheat::Code c;
+    c.name = name;
+    c.group = -1;
+    c.analog = true;
+    c.words = {0x02000000, 1};
+    k.codes.push_back(c);
+  }
+  MinUiMenu m(true);
+  m.set_settings_host(&h);
+  m.set_cheats(&k.codes, &k.groups);
+  to_options(m, kCheatsRow);
+  m.input(press(B::BTN_A));
+  CHECK(m.page() == Page::Cheats);
+  CHECK(!m.analog_cheats());
+  for (int i = 0; i < 20; ++i) { m.input(press(B::BTN_A)); m.input(press(B::BTN_DOWN)); }
+  CHECK(!k.codes[6].enabled && !k.codes[7].enabled);                 // never reached
+  draw_everywhere(m, "the cheats page without the analog codes");
+  m.input(press(B::BTN_B));
+  to_options(m, kAnalog);
+  m.input(press(B::BTN_A));
+  CHECK(m.page() == Page::Settings);
+  CHECK(m.settings_table() == MinUiMenu::kAnalogTable);
+  draw_everywhere(m, "the analog page on its cheats link");
+  m.input(press(B::BTN_LEFT));                                       // the link steps nothing
+  CHECK(h.writes.empty());
+  m.input(press(B::BTN_A));
+  CHECK(m.page() == Page::Cheats);
+  CHECK(m.analog_cheats());
+  m.input(press(B::BTN_A));
+  CHECK(k.codes[6].enabled);
+  m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_A));
+  CHECK(k.codes[7].enabled);
+  draw_everywhere(m, "the analog cheats");
+  m.input(press(B::BTN_B));
+  CHECK(m.page() == Page::Settings);
+  m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_RIGHT));
+  CHECK(h.writes.back() == std::string(ds::sdl::kAnalogSettings[0].key));
+  m.input(press(B::BTN_B));
+  CHECK(m.page() == Page::Options);
+  // Only analog codes: no Cheats row, and the Analog page has its link.
+  std::vector<ds::cheat::Code> only(k.codes.begin() + 6, k.codes.end());
+  MinUiMenu n(true);
+  n.set_settings_host(&h);
+  n.set_cheats(&only, &k.groups);
+  to_options(n, kCheatsRow);                                         // Manage Save Slots moves up
+  n.input(press(B::BTN_A));
+  CHECK(n.page() == Page::Slots);
+  // No analog codes: no link, and the first row is ANALOG PATCH.
+  Cheats plain;
+  FakeHost g;
+  MinUiMenu o(true);
+  o.set_settings_host(&g);
+  o.set_cheats(&plain.codes, &plain.groups);
+  to_options(o, kAnalog);
+  o.input(press(B::BTN_A));
+  o.input(press(B::BTN_RIGHT));
+  CHECK(!g.writes.empty() && g.writes.back() == std::string("pad.analog"));
+  draw_everywhere(o, "the analog page");
+}
+
+const ds::sdl::Setting& setting(const ds::sdl::Setting* table, const char* key) {
+  for (int i = 0; table[i].key; ++i)
+    if (!std::strcmp(table[i].key, key)) return table[i];
+  CHECK(false);
+  return table[0];
+}
+
+// MENU LANGUAGE never shows; BRIGHTNESS and the DSi rows only when the host
+// has what they are about. Any other switched-off row still shows.
+void test_hidden_rows() {
+  FakeHost h;
+  MinUiMenu m(true);
+  m.set_settings_host(&h);
+  const auto& lang = setting(ds::sdl::kEmuSettings, "ui.language");
+  const auto& bright = setting(ds::sdl::kUserSettings, "emu.brightness");
+  const auto& sync = setting(ds::sdl::kUserSettings, "emu.dsi_user_sync");
+  const auto& enhanced = setting(ds::sdl::kEmuSettings, "emu.dsi_enhanced");
+  const auto& colour = setting(ds::sdl::kUserSettings, "user.colour");
+  CHECK(bright.depends == ds::sdl::Dep::HostBacklight);
+  CHECK(sync.depends == ds::sdl::Dep::DsiFirmware);
+  CHECK(m.row_hidden(lang));
+  CHECK(!m.row_hidden(bright) && !m.row_hidden(sync) && !m.row_hidden(enhanced));
+  h.off["ui.language"] = false;
+  CHECK(m.row_hidden(lang));
+  for (const char* k : {"emu.brightness", "emu.dsi_user_sync", "emu.dsi_camera_image", "emu.dsi_enhanced", "user.colour"}) h.off[k] = true;
+  CHECK(m.row_hidden(bright) && m.row_hidden(sync) && m.row_hidden(enhanced));
+  CHECK(!m.row_hidden(colour));
+  MinUiMenu bare(true);
+  CHECK(bare.row_hidden(lang));
+  CHECK(bare.row_hidden(bright));
+  // The page's rows go round without them: from FAVOURITE COLOUR, once
+  // round the shown rows lands on it again.
+  int shown = 0;
+  for (int i = 0; ds::sdl::kUserSettings[i].key; ++i) if (!m.row_hidden(ds::sdl::kUserSettings[i])) ++shown;
+  CHECK(shown == ds::sdl::settings_count(ds::sdl::kUserSettings) - 3);
+  h.off.erase("user.colour");
+  to_options(m, kDsOptions);
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_DOWN));
+  for (int i = 0; i < shown; ++i) m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_RIGHT));
+  CHECK(h.writes.back() == "user.colour");
+  draw_everywhere(m, "the DS options page without its hidden rows");
+  // The Emulation page opens on FRAMESKIP, not the language.
+  to_options(m, kEmulation);
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_RIGHT));
+  CHECK(h.writes.back() == "emu.frameskip");
+}
+
+// STYLUS SPEED, after the bindings in either column: half a pixel a frame
+// at a time between 0.5 and 16, 4.0 when unset. Clear and Defaults pass it by.
+void test_stylus_speed() {
+  FakeHost h;
+  MinUiMenu m(true);
+  m.set_settings_host(&h);
+  to_options(m, kControls);
+  m.input(press(B::BTN_A));
+  for (int i = 0; i < h.rows; ++i) m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_RIGHT));
+  CHECK(h.kv["pad.stylus_speed"] == "4.5");
+  m.input(press(B::BTN_LEFT));
+  m.input(press(B::BTN_LEFT));
+  CHECK(h.kv["pad.stylus_speed"] == "3.5");
+  draw_everywhere(m, "the controls page on STYLUS SPEED");
+  h.kv["pad.stylus_speed"] = "15.5";
+  m.input(press(B::BTN_RIGHT));
+  CHECK(h.kv["pad.stylus_speed"] == "16.0");
+  size_t writes = h.writes.size();
+  m.input(press(B::BTN_RIGHT));
+  CHECK(h.writes.size() == writes);
+  h.kv["pad.stylus_speed"] = "1";
+  m.input(press(B::BTN_LEFT));
+  CHECK(h.kv["pad.stylus_speed"] == "0.5");
+  writes = h.writes.size();
+  m.input(press(B::BTN_LEFT));
+  m.input(press(B::BTN_Y));                                          // Clear
+  m.input(press(B::BTN_X));                                          // Defaults, twice
+  m.input(press(B::BTN_X));
+  m.input(press(B::BTN_A));                                          // no capture
+  CHECK(h.writes.size() == writes);
+  CHECK(!h.capturing_);
+  // The same with a pad, where they go by position.
+  FakeHost p;
+  p.pad = true;
+  MinUiMenu n(true);
+  n.set_settings_host(&p);
+  to_options(n, kControls);
+  n.input(press(B::BTN_A));
+  n.input(press(B::BTN_UP));                                         // wraps to STYLUS SPEED
+  n.input(press(B::BTN_RIGHT));
+  CHECK(p.kv["pad.stylus_speed"] == "4.5");
+  writes = p.writes.size();
+  for (u32 face : {1u << 2, 1u << 3, 1u << 3}) { n.face_presses(face); n.input(0); }
+  CHECK(p.writes.size() == writes);
 }
 
 // Every slot that can hold a state, 8 and 9 and the auto state included,
@@ -726,6 +1003,7 @@ void test_key_repeat() {
     m.update(press(B::BTN_RIGHT), down, 0);
     return !h.writes.empty() && h.writes.back() == t[i].key;
   };
+  ++t;                                                               // MENU LANGUAGE is hidden
   m.update(0, down, 0);                                              // the hold starts
   m.update(0, down, 399);                                            // still inside the delay
   CHECK(row_is(0));
@@ -845,7 +1123,7 @@ void test_draw_bounds() {
   m.input(press(B::BTN_DOWN));
   m.input(press(B::BTN_A));
   draw_everywhere(m, "options");
-  for (int row : {kEmulation, kVisualFx, kLayout, kControls, kDsOptions, kCheatsRow, kAchievements, kSlots}) {
+  for (int row : {kEmulation, kVisualFx, kLayout, kControls, kAnalog, kDsOptions, kCheatsRow, kAchievements, kSlots}) {
     to_options(m, row);
     m.input(press(B::BTN_A));
     draw_everywhere(m, "a sub-page");
@@ -855,7 +1133,19 @@ void test_draw_bounds() {
   to_options(m, kAchievements);
   m.input(press(B::BTN_A));
   m.input(press(B::BTN_A));
-  draw_everywhere(m, "the name editor");
+  draw_everywhere(m, "the keyboard, a username");
+  for (int i = 0; i < 25; ++i) m.input(press(B::BTN_A));
+  draw_everywhere(m, "the keyboard, a full username");
+  m.input(press(B::BTN_START));
+  for (int i = 0; i < 40; ++i) m.input(press(B::BTN_A));
+  m.input(press(B::BTN_R));
+  m.input(press(B::BTN_UP));
+  draw_everywhere(m, "the keyboard, a password on the symbols");
+  to_options(m, kDsOptions);
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_A));
+  CHECK(m.page() == Page::Keyboard);
+  draw_everywhere(m, "the keyboard, a nickname");
   // The settings page with the canvas too small for even one row of text
   // must still stay inside it.
   to_options(m, kEmulation);
@@ -953,8 +1243,8 @@ void test_preview_shows_the_thumbnail() {
 
 namespace sc = ds::sdl::minui_shortcuts;
 
-// Options rows with a pad: Shortcuts follows Controls.
-constexpr int kShortcutsRow = kControls + 1;
+// Options rows with a pad: Shortcuts follows Controls and Analog.
+constexpr int kShortcutsRow = kControls + 2;
 
 int shortcut_row(const char* key) {
   for (int i = 0; i < sc::kShortcutCount; ++i)
@@ -1324,21 +1614,31 @@ void test_setting_notice() {
   CHECK(MinUiMenu::setting_notice("video.screen", "bottom") == "MAIN SCREEN: BOTTOM");
   CHECK(MinUiMenu::setting_notice("video.pip_corner", "tr") == "PIP CORNER: TOP RIGHT");
   CHECK(MinUiMenu::setting_notice("video.nothing", "pip") == "pip");
+  // COLOUR is upstream's row now, labelled as upstream labels it.
+  CHECK(MinUiMenu::setting_notice("video.colour", "nds") == "COLOUR: DS");
+  CHECK(MinUiMenu::setting_notice("pad.analog", "dual") == "ANALOG PATCH: TWO STICKS");
 }
 
-// Visual FX has SHADER PRESET after BILINEAR, then the link to the Shaders
-// page, where the pak's COLOUR, SCALING, FILTER, PATTERN, GLOW and CURVE rows
-// step from their defaults and say when the value is one this device is too
-// slow for, while still letting it be picked. B goes back to the link. The
-// shortcuts that step them ship unbound.
+// Visual FX has SHADER PRESET, then the link to the Shaders page, where the
+// pak's SCALING, FILTER, PATTERN, GLOW and CURVE rows step from their
+// defaults; COLOUR is upstream's own row on Visual FX. Both say when the
+// value is one this device is too slow for, while still letting it be
+// picked. B goes back to the link. The shortcuts that step them ship unbound.
 void test_shader_rows() {
   const int link = shaders_link_row();
   CHECK(link > 0);
-  CHECK(!std::strcmp(ds::sdl::kVideoSettings[link - 2].key, "video.linear"));
+  CHECK(!std::strcmp(ds::sdl::kVideoSettings[link - 1].key, "video.preset"));
+  int colour = -1;
   for (int i = 0; ds::sdl::kVideoSettings[i].key; ++i)
-    CHECK(std::strcmp(ds::sdl::kVideoSettings[i].key, "video.colour") != 0);
-  const char* const order[] = {"video.colour", "video.scaling", "video.filter", "video.pattern", "video.glow"};
-  for (int i = 0; i < 5; ++i) CHECK(!std::strcmp(ds::sdl::kShaderSettings[i].key, order[i]));
+    if (!std::strcmp(ds::sdl::kVideoSettings[i].key, "video.colour")) colour = i;
+  CHECK(colour > link - 1);
+  const ds::sdl::Setting& c = ds::sdl::kVideoSettings[colour];
+  CHECK(c.nchoices == 14);
+  CHECK(!std::strcmp(c.choices[0].value, "off") && !std::strcmp(c.choices[1].value, "nds") && !std::strcmp(c.choices[2].value, "nds_lite"));
+  const char* const order[] = {"video.scaling", "video.filter", "video.pattern", "video.glow", "video.glow_strength",
+                               "video.glow_radius", "video.bloom_threshold", "video.curve"};
+  CHECK(ds::sdl::settings_count(ds::sdl::kShaderSettings) == 8);
+  for (int i = 0; i < 8; ++i) CHECK(!std::strcmp(ds::sdl::kShaderSettings[i].key, order[i]));
   FakeHost h;
   MinUiMenu m(true);
   m.set_settings_host(&h);
@@ -1354,9 +1654,7 @@ void test_shader_rows() {
   CHECK(h.writes.size() == before);
   m.input(press(B::BTN_A));
   CHECK(m.page() == Page::Settings);
-  m.input(press(B::BTN_RIGHT));
-  CHECK(h.kv["video.colour"] == "nds");
-  m.input(press(B::BTN_DOWN));
+  CHECK(m.settings_table() == MinUiMenu::kShaderTable);
   m.input(press(B::BTN_RIGHT));
   CHECK(h.kv["video.scaling"] == "sharp_bilinear");
   m.input(press(B::BTN_DOWN));
@@ -1370,12 +1668,24 @@ void test_shader_rows() {
   CHECK(h.kv["video.pattern"] == "lcd");
   draw_everywhere(m, "the shaders page with the pattern off");
   h.off.erase("video.pattern");
-  // B goes back to Visual FX on the link, and RIGHT opens the page again at its top.
+  // GLOW and its numbers step from auto.
+  m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_RIGHT));
+  CHECK(h.kv["video.glow"] == "off");
+  m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_RIGHT));
+  CHECK(h.kv["video.glow_strength"] == "0.05");
+  draw_everywhere(m, "the glow rows");
+  // B goes back to Visual FX on the link.
   m.input(press(B::BTN_B));
   CHECK(m.page() == Page::Settings);
+  CHECK(m.settings_table() == 1);
   m.input(press(B::BTN_LEFT));
-  CHECK(h.writes.back() == "video.pattern");                         // still the link: nothing written
+  CHECK(h.writes.back() == "video.glow_strength");                   // still the link: nothing written
+  // COLOUR, below it: the row after the link is the table's row after SHADER PRESET.
+  for (int i = link; i <= colour; ++i) m.input(press(B::BTN_DOWN));
   m.input(press(B::BTN_RIGHT));
+  CHECK(h.kv["video.colour"] == "nds");
   m.input(press(B::BTN_LEFT));
   CHECK(h.kv["video.colour"] == "off");
 
@@ -1385,10 +1695,10 @@ void test_shader_rows() {
   CHECK(MinUiMenu::slow_on_device("video.colour", "nds"));
   CHECK(MinUiMenu::slow_on_device("video.pattern", "beads"));
   CHECK(!MinUiMenu::slow_on_device("video.pattern", "nds"));
-  CHECK(!MinUiMenu::slow_on_device("video.colour", "gba"));
+  CHECK(!MinUiMenu::slow_on_device("video.colour", "nds_lite"));
   CHECK(!MinUiMenu::slow_on_device("emu.speed", "nds"));
   m.input(press(B::BTN_RIGHT));
-  CHECK(h.kv["video.colour"] == "nds");   // offered all the same
+  CHECK(h.kv["video.colour"] == "nds");   // offered all the same, on upstream's row
   draw_everywhere(m, "a value too slow for the device");
   unsetenv("MINUI_SLOW_SHADERS");
 
@@ -1398,18 +1708,54 @@ void test_shader_rows() {
       if (!std::strcmp(s.key, key)) { found = true; CHECK(!std::strcmp(s.chord, "none") && !std::strcmp(s.upstream, "none")); }
     CHECK(found);
   }
+  CHECK(MinUiMenu::setting_notice("video.colour", "nds_lite") == "COLOUR: DS LITE");
   CHECK(MinUiMenu::setting_notice("video.colour", "ds_classic") == "COLOUR: DS CLASSIC");
   CHECK(MinUiMenu::setting_notice("video.pattern", "scanlines") == "PATTERN: SCANLINES");
   CHECK(MinUiMenu::setting_notice("video.glow", "halation") == "GLOW: HALATION");
   CHECK(MinUiMenu::setting_notice("video.curve", "barrel") == "CURVE: BARREL");
-  // GLOW and its numbers step from auto.
-  for (int i = 0; i < 4; ++i) m.input(press(B::BTN_DOWN));
-  m.input(press(B::BTN_RIGHT));
-  CHECK(h.kv["video.glow"] == "off");
-  m.input(press(B::BTN_DOWN));
-  m.input(press(B::BTN_RIGHT));
-  CHECK(h.kv["video.glow_strength"] == "0.05");
-  draw_everywhere(m, "the glow rows");
+}
+
+// The pickers before a game starts, in either look and at every panel size:
+// inside the canvas with the switch selected or not, and a choice too long
+// for its row runs as a marquee, which it says so the caller keeps drawing.
+void test_picker() {
+  const std::vector<std::string> saves = {"RAW (.SAV)", "DRASTIC (.DSV)", "RETROARCH (.SRM)"};
+  std::vector<std::string> many;
+  for (int i = 0; i < 30; ++i) many.push_back("GBA GAME " + std::to_string(i));
+  many[20] = "A GBA GAME WHOSE NAME RUNS ON AND ON, FAR PAST THE EDGE OF EVEN THE WIDEST PANEL THIS PAK RUNS ON, AND ON";
+  const int sizes[][2] = {{256, 192}, {640, 480}, {720, 720}, {1024, 768}, {1280, 720}};
+  ::unsetenv("MINUI_FONT");
+  for (const char* style : {"minui", "nextui"}) {
+    ::setenv("MINUI_STYLE", style, 1);
+    for (const auto& s : sizes) {
+      for (int sel : {0, 2, 3})
+        for (bool remember : {false, true}) {
+          Guarded g(s[0], s[1]);
+          const bool moving = ds::sdl::minui_draw_picker(g.canvas(), "SAVE FILE", "THIS GAME HAS MORE THAN ONE SAVE", saves, sel, remember,
+                                                         "DON'T ASK AGAIN FOR THIS GAME", "A USE THIS SAVE   B THE NEWEST", 0);
+          CHECK(!moving);
+          CHECK(g.guard_intact());
+          CHECK(g.drew());
+        }
+      for (int sel : {0, 20, 29, 30})
+        for (u32 ms : {0u, 3000u}) {
+          Guarded g(s[0], s[1]);
+          const bool moving = ds::sdl::minui_draw_picker(g.canvas(), "GBA CARTRIDGE", nullptr, many, sel, false,
+                                                         "DON'T ASK AGAIN FOR THIS GAME", "A INSERT   B NO GBA GAME", ms);
+          if (!g.guard_intact()) std::fprintf(stderr, "the picker drew outside a %dx%d canvas\n", s[0], s[1]);
+          CHECK(g.guard_intact());
+          CHECK(g.drew());
+          CHECK(moving == (sel == 20));
+        }
+    }
+    // The title pill is in the look's colour: NextUI's accent, MinUI's black.
+    Guarded g(640, 480);
+    ds::sdl::minui_draw_picker(g.canvas(), "SAVE FILE", "", saves, 0, false, "DON'T ASK AGAIN", "", 0);
+    const u32 accent = gfx::Theme::from_env().title_pill();
+    CHECK(g.at(26, 50) == accent);
+    CHECK(accent == (std::strcmp(style, "nextui") == 0 ? gfx::Theme().color[1] : gfx::kBlack));
+  }
+  ::unsetenv("MINUI_STYLE");
 }
 
 // ---------------------------------------------------------------------------
@@ -1585,7 +1931,11 @@ int main() {
   test_controls_hides_shortcuts();
   test_cheats();
   test_achievements();
-  test_text_editor();
+  test_keyboard();
+  test_keyboard_password();
+  test_analog_page();
+  test_hidden_rows();
+  test_stylus_speed();
   test_manage_slots();
   test_key_repeat();
   test_game_picker_is_upstreams();
@@ -1609,6 +1959,7 @@ int main() {
   test_notice_bounds();
   test_setting_notice();
   test_shader_rows();
+  test_picker();
   test_painter_alpha();
   test_blend();
   test_decode_png_and_bmp();

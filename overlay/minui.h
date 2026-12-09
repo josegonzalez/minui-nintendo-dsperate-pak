@@ -46,6 +46,9 @@ public:
   // KEY_POWER. Harmless where there is neither.
   void open();
   void close();
+  // run() can now return from many places, and runs again in-process for a
+  // restart, so the node is closed whichever way it leaves.
+  ~MinUi() { close(); }
 
   // Once a frame, from the top of the loop body so it runs while paused too.
   // Non-blocking.

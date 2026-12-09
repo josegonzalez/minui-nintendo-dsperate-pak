@@ -5,8 +5,9 @@
 // The pak's COLOUR and PATTERN shaders: that the tables hold the shaders'
 // own maths, that the NEON kernel matches its reference (GCC 8 has
 // miscompiled a NEON kernel here before, patch 0002), that the scaler draws
-// them where the frontend says and leaves everything else alone, and that
-// the rows step the way the menu and the shortcuts expect.
+// them where the frontend says and leaves everything else alone, that COLOUR
+// reaches the core's output stage by the right path and swaps cleanly, and
+// that the rows step the way the menu and the shortcuts expect.
 #include "frontend/sdl/minui_resample.h"
 #include "frontend/sdl/minui_shader.h"
 #include "frontend/sdl/settings.h"
@@ -50,7 +51,42 @@ const ds::sdl::Setting* video_row(const char* key) {
 const ds::sdl::Setting* shader_row(const char* key) {
   for (int i = 0; ds::sdl::kShaderSettings[i].key; ++i)
     if (!std::strcmp(ds::sdl::kShaderSettings[i].key, key)) return &ds::sdl::kShaderSettings[i];
-  return nullptr;
+  return video_row(key);   // COLOUR is upstream's row, on Visual FX
+}
+
+// A frame through the core's output stage: both engines on, no layers, each
+// line's backdrop a colour of its own (written in the HBlank before it), so
+// every screen shows 192 colours. The same seed draws the same frame, the
+// first of a machine or a later one.
+u16 backdrop(u32 screen, u32 line, u32 seed) { return static_cast<u16>((line * 2654435761u + screen * 40503u + seed * 97u) >> 7 & 0x7FFF); }
+void set_backdrops(ds::NDS& n, u32 line, u32 seed) {
+  n.bus.dma_write16(ds::Cpu::ARM9, 0x05000000, backdrop(0, line, seed));
+  n.bus.dma_write16(ds::Cpu::ARM9, 0x05000400, backdrop(1, line, seed));
+}
+void frame_setup(ds::NDS& n) {
+  n.io.powcnt1 = 0x820F; n.gpu.set_powcnt(0x820F);
+  n.bus.dma_write32(ds::Cpu::ARM9, 0x04000000, 0x00010000);   // engine A: mode 0, no layers, display mode 1
+  n.bus.dma_write32(ds::Cpu::ARM9, 0x04001000, 0x00010000);   // engine B likewise
+}
+void run_frame(ds::NDS& n, u32 seed) {
+  set_backdrops(n, 0, seed);
+  // As NDS::run_frame: the first frame begins at line 0 with no line-0 event,
+  // every later one with the event that wraps the line count round.
+  if (!n.gpu.frame_begun()) n.gpu.begin_frame();
+  else n.gpu.on_scanline_start();
+  for (u32 l = 0; l < 263; ++l) {
+    if (l) n.gpu.on_scanline_start();
+    n.gpu.on_hblank();
+    if (l + 1 < SCREEN_H) set_backdrops(n, l + 1, seed);
+  }
+  n.gpu.quiesce();
+}
+std::vector<u32> copy_screen(const u32* fb) { return std::vector<u32>(fb, fb + SCREEN_W * SCREEN_H); }
+// What the core's output stage makes of `raw` under the colour it holds now.
+std::vector<u32> coloured(const std::vector<u32>& raw, const Gpu& gpu) {
+  std::vector<u32> out(raw.size());
+  sh::recolour_frame(raw.data(), out.data(), gpu);
+  return out;
 }
 
 // A test image: every 5-bit colour somewhere, in runs and in noise.
@@ -94,6 +130,9 @@ void test_presets() {
   }
   sh::Colour c = sh::Colour::Gba;
   CHECK(!sh::parse_colour("sepia", c) && c == sh::Colour::Off);
+  // ds_lite was nds_lite's name before upstream took it; old inis still read.
+  CHECK(sh::parse_colour("ds_lite", c) && c == sh::Colour::NdsLite && sh::canonical_colour("ds_lite") == "nds_lite");
+  CHECK(!std::strcmp(sh::colour_name(sh::Colour::NdsLite), "nds_lite"));
   sh::Pattern p = sh::Pattern::Lcd;
   CHECK(!sh::parse_pattern("hq4x", p) && p == sh::Pattern::Off);
   // Visual FX: SHADER PRESET after BILINEAR, off by default.
@@ -103,11 +142,21 @@ void test_presets() {
   CHECK(lin >= 0);
   CHECK(!std::strcmp(v[lin + 1].key, "video.preset") && v[lin + 1].choices == sh::kPresets && v[lin + 1].nchoices == sh::kPresetCount);
   CHECK(!std::strcmp(v[lin + 1].def, "off"));
-  for (int i = 0; v[i].key; ++i) CHECK(std::strncmp(v[i].key, "video.colour", 12) && std::strncmp(v[i].key, "video.glow", 10));
-  // Shaders (Advanced): every row, over the lists above.
+  // COLOUR is upstream's row, once, with every profile: upstream's two first,
+  // under upstream's labels.
+  int colours = 0;
+  for (int i = 0; v[i].key; ++i) {
+    CHECK(std::strncmp(v[i].key, "video.glow", 10));
+    if (std::strcmp(v[i].key, "video.colour")) continue;
+    ++colours;
+    CHECK(v[i].choices == sh::kColours && v[i].nchoices == sh::kColourCount && v[i].nchoices == 14 && !std::strcmp(v[i].def, "off"));
+  }
+  CHECK(colours == 1);
+  CHECK(!std::strcmp(sh::kColours[1].value, "nds") && !std::strcmp(sh::kColours[1].label, "DS"));
+  CHECK(!std::strcmp(sh::kColours[2].value, "nds_lite") && !std::strcmp(sh::kColours[2].label, "DS LITE"));
+  // Shaders (Advanced): every row, over the lists above; COLOUR is not one.
   const ds::sdl::Setting* t = ds::sdl::kShaderSettings;
   const struct { const char* key; const ds::sdl::Choice* c; u8 n; const char* def; ds::sdl::Dep dep; } rows[] = {
-    {"video.colour", sh::kColours, sh::kColourCount, "off", ds::sdl::Dep::None},
     {"video.scaling", sh::kScalings, sh::kScalingCount, "off", ds::sdl::Dep::Scaling},
     {"video.filter", sh::kFilters, sh::kFilterCount, "off", ds::sdl::Dep::None},
     {"video.pattern", sh::kPatterns, sh::kPatternCount, "off", ds::sdl::Dep::Pattern},
@@ -122,7 +171,7 @@ void test_presets() {
     CHECK(!std::strcmp(t[i].key, rows[i].key) && !std::strcmp(t[i].def, rows[i].def) && t[i].depends == rows[i].dep);
     if (rows[i].c) CHECK(t[i].choices == rows[i].c && t[i].nchoices == rows[i].n);
   }
-  CHECK(t[6].hi == sh::GLOW_MAX_RADIUS);
+  CHECK(t[5].hi == sh::GLOW_MAX_RADIUS);
   // Every list's labels fit the value column, and its names are unique.
   for (const auto& l : {std::make_pair(sh::kScalings, sh::kScalingCount), std::make_pair(sh::kFilters, sh::kFilterCount),
                         std::make_pair(sh::kCurves, sh::kCurveCount), std::make_pair(sh::kPresets, sh::kPresetCount),
@@ -235,11 +284,6 @@ void test_colour_double_buffer() {
   CHECK(t.lut() != nullptr);
   CHECK(t.commit());
   CHECK(t.lut() == nullptr);
-  // apply() with nothing staged copies.
-  const std::vector<u32> img = test_image(1);
-  std::vector<u32> out(img.size());
-  t.apply(img.data(), out.data(), img.size());
-  CHECK(out == img);
 }
 
 // ---- patterns ----------------------------------------------------------------
@@ -435,17 +479,14 @@ void test_crt() {
 // ---- through the scaler --------------------------------------------------------
 
 // The scaler with the hooks: nothing set is upstream's nearest to the byte;
-// colour then pattern is the table looked up and the class row applied,
-// rows cropped by an overscale included.
+// a pattern is the class row applied, rows cropped by an overscale included.
+// (COLOUR is the output stage's, before the scaler: test_colour_comes_first.)
 void test_scaler() {
   const std::vector<u32> img = test_image(3);
   const u32 W = 640, H = 480;
   for (bool crop : {false, true}) {
     const u32 y_lo = crop ? 60 : 0, y_hi = crop ? 420 : H;
     const std::vector<u16> xr = nearest_xrun(W, 0, W);
-    sh::ColourTable colour;
-    colour.stage(sh::Colour::DsClassic, sh::Tone::None);
-    colour.finish();
     sh::PatternStore pat;   // crt: the spread's bright rows too
     CHECK(sh::build_pattern(sh::Pattern::Crt, W, H, 0, W, pat) && pat.rows.bright);
     for (int hooks = 0; hooks < 2; ++hooks) {
@@ -453,7 +494,7 @@ void test_scaler() {
       std::vector<u32> out(W * (y_hi - y_lo), 0xDEADBEEF), other(W * H);
       Gpu::ScaleTarget t{out.data(), W, H, xr.data()};
       t.y_lo = y_lo; t.y_hi = y_hi;
-      if (hooks) { t.colour_lut = colour.lut(); t.colour = sh::colour_line; t.pattern = pat.get(); t.modulate = sh::modulate_class; }
+      if (hooks) { t.pattern = pat.get(); t.modulate = sh::modulate_class; }
       n.gpu.set_scale_target(0, t);
       n.gpu.set_scale_target(1, Gpu::ScaleTarget{other.data(), W, H, xr.data()});
       n.gpu.scale_image(0, img.data());
@@ -464,7 +505,6 @@ void test_scaler() {
           const u32 s = x * SCREEN_W / W;
           u32 want = img[L * SCREEN_W + s];
           if (hooks) {
-            want = colour.lut()[sh::colour_index(want)];
             const size_t at = (static_cast<size_t>(pat.row_class[y]) * W + x) * 4;
             sh::ref::modulate_row(&want, &pat.mul[at], &pat.bright[at], pat.rows.weight, &pat.add[at], 1, &want);
           }
@@ -477,15 +517,20 @@ void test_scaler() {
   }
 }
 
-// Colour comes before everything the scaler does: through bilinear and
-// chunky, a coloured line is the line coloured first.
+// Colour comes before everything the scaler does: a frame the output stage
+// colours with a table profile, through a FILTER and bilinear or chunky, is
+// the uncoloured frame coloured line by line first. recolour_frame, which the
+// paused menu's backdrop runs, gives the same coloured frame.
 void test_colour_comes_first() {
-  const std::vector<u32> img = test_image(5);
+  ds::NDS plain_run;
+  frame_setup(plain_run);
+  run_frame(plain_run, 5);
+  const std::vector<u32> raw = copy_screen(plain_run.gpu.framebuffer(0));
   sh::ColourTable colour;
   colour.stage(sh::Colour::Vivid, sh::Tone::None);
   colour.finish();
-  std::vector<u32> pre(img.size());
-  colour.apply(img.data(), pre.data(), img.size());
+  std::vector<u32> pre(raw.size());
+  for (u32 y = 0; y < SCREEN_H; ++y) sh::colour_line(colour.lut(), &raw[y * SCREEN_W], &pre[y * SCREEN_W]);
   const u32 W = 640, H = 480;
   const std::vector<u16> xr = nearest_xrun(W, 0, W);
   std::vector<u16> pairs = xr;   // chunky's: the even pixel's run widened over the odd one's (display.cpp)
@@ -494,19 +539,214 @@ void test_colour_comes_first() {
   std::vector<u8> lwx(W);
   for (u32 x = 0; x < W; ++x) { lsx[x] = static_cast<u16>(std::min<u32>(254, x * 255 / W)); lwx[x] = static_cast<u8>(x * 37); }
   for (int mode = 0; mode < 2; ++mode) {
+    sh::NeighbourFilter f, g;
+    f.configure(sh::Filter::FastSharpen);
+    g.configure(sh::Filter::FastSharpen);
+    std::vector<u32> filtered(pre.size());
+    g.frame(pre.data(), filtered.data());
     std::vector<u32> a(W * H), b(W * H), other(W * H);
-    for (int pass = 0; pass < 2; ++pass) {
+    // a: the scaler alone, from the frame coloured and filtered here.
+    {
       ds::NDS n;
-      Gpu::ScaleTarget t{pass ? b.data() : a.data(), W, H, mode ? pairs.data() : xr.data()};
+      Gpu::ScaleTarget t{a.data(), W, H, mode ? pairs.data() : xr.data()};
       if (mode == 0) { t.bilinear = true; t.lin_sx = lsx.data(); t.lin_wx = lwx.data(); }
       else t.chunky = 2;
-      if (pass) { t.colour_lut = colour.lut(); t.colour = sh::colour_line; }
       n.gpu.set_scale_target(0, t);
       n.gpu.set_scale_target(1, Gpu::ScaleTarget{other.data(), W, H, xr.data()});
-      n.gpu.scale_image(0, pass ? img.data() : pre.data());
+      n.gpu.scale_image(0, filtered.data());
+    }
+    // b: a frame drawn, coloured by the output stage, filtered by the scaler's hooks.
+    {
+      ds::NDS n;
+      frame_setup(n);
+      sh::colour_committed(n.gpu, colour);
+      CHECK(n.gpu.colour_active() && n.gpu.colour_table_lut() == colour.lut());
+      Gpu::ScaleTarget t{b.data(), W, H, mode ? pairs.data() : xr.data()};
+      if (mode == 0) { t.bilinear = true; t.lin_sx = lsx.data(); t.lin_wx = lwx.data(); }
+      else t.chunky = 2;
+      t.filter_delay = f.delay(); t.filter_state = static_cast<sh::LineFilter*>(&f);
+      t.filter_push = sh::LineFilter::push_hook; t.filter_pull = sh::LineFilter::pull_hook;
+      n.gpu.set_scale_target(0, t);
+      n.gpu.set_scale_target(1, Gpu::ScaleTarget{other.data(), W, H, xr.data()});
+      run_frame(n, 5);
+      CHECK(coloured(raw, n.gpu) == pre);
     }
     CHECK(a == b);
   }
+}
+
+// ---- the output stage ----------------------------------------------------------
+
+// The six profiles upstream's kernel takes from the pak are its model, exactly
+// the pak's table at every colour the DS shows. (Upstream's kernels_test holds
+// the kernel to the model within 3/255, for every profile.)
+void test_kernel_profiles() {
+  for (const char* name : {"natural", "gba", "pocket_green", "amber", "warm_paper", "cool_crisp"}) {
+    ds::gpu::ColourProfile p;
+    sh::Colour c;
+    CHECK(ds::gpu::parse_colour_profile(name, p) && sh::parse_colour(name, c));
+    int bad = 0;
+    for (u32 k = 0; k < sh::COLOUR_ENTRIES; ++k) {
+      const u32 in6[3] = {k >> 12 & 63, k >> 6 & 63, k & 63};
+      u8 model[3];
+      ds::gpu::colour_model(p, in6, model);
+      const double in[3] = {expand6(in6[0]) / 255.0, expand6(in6[1]) / 255.0, expand6(in6[2]) / 255.0};
+      double out[3];
+      sh::colour_of(c, sh::Tone::None, in, out);
+      for (int ch = 0; ch < 3; ++ch)
+        if (model[ch] != byte_of(out[ch]) && ++bad < 4)
+          std::fprintf(stderr, "%s: (%u,%u,%u) channel %d model %u, table %d\n", name, in6[0], in6[1], in6[2], ch, model[ch], byte_of(out[ch]));
+    }
+    CHECK(bad == 0);
+  }
+}
+
+// Upstream's kernel draws what it has exactly and nothing toned; the table the rest.
+void test_colour_path() {
+  using P = sh::ColourPath;
+  for (const char* k : {"nds", "nds_lite", "ds_lite", "natural", "gba", "pocket_green", "amber", "warm_paper", "cool_crisp"}) {
+    CHECK(sh::colour_path(k, sh::Tone::None) == P::Kernel);
+    CHECK(sh::colour_path(k, sh::Tone::ZfastGamma) == P::Table && sh::colour_path(k, sh::Tone::RetroV2) == P::Table);
+  }
+  for (const char* k : {"ds_classic", "natural_vision", "nds_natural_vision", "vivid", "bold"})
+    CHECK(sh::colour_path(k, sh::Tone::None) == P::Table);
+  CHECK(sh::colour_path("off", sh::Tone::None) == P::None);
+  CHECK(sh::colour_path("off", sh::Tone::ZfastGamma) == P::Table);
+  // Every colour, and every preset's, has a path, and the row's values are the table's.
+  for (u8 i = 0; i < sh::kColourCount; ++i) {
+    sh::Colour c;
+    CHECK(sh::parse_colour(sh::kColours[i].value, c));
+    CHECK((sh::colour_path(sh::kColours[i].value, sh::Tone::None) == P::None) == (i == 0));
+  }
+  for (const sh::Preset& p : sh::kPresetTable) {
+    sh::Colour c;
+    CHECK(sh::parse_colour(sh::colour_name(p.colour), c) && c == p.colour);
+  }
+}
+
+// The core colours every shown line, keeps the frame before colour while
+// asked, says which frame was uncoloured after colour goes off, and times
+// its pass, for a kernel profile and a table one.
+void test_output_stage() {
+  for (const char* name : {"nds", "ds_classic"}) {
+    ds::NDS n;
+    frame_setup(n);
+    sh::ColourTable table;
+    run_frame(n, 3);
+    const std::vector<u32> raw[2] = {copy_screen(n.gpu.framebuffer(0)), copy_screen(n.gpu.framebuffer(1))};
+    CHECK(!n.gpu.colour_active() && n.gpu.uncoloured_frame(0) == n.gpu.framebuffer(0));
+    n.gpu.set_keep_uncoloured(true);
+    n.gpu.set_colour_timing(true);
+    sh::select_colour(n.gpu, table, name, sh::Tone::None);
+    if (table.finish()) sh::colour_committed(n.gpu, table);
+    CHECK(n.gpu.colour_active());
+    CHECK((n.gpu.colour_table_lut() != nullptr) == (std::strcmp(name, "ds_classic") == 0));
+    n.gpu.take_colour_ns();
+    run_frame(n, 3);
+    CHECK(n.gpu.take_colour_ns() > 0 && n.gpu.take_colour_ns() == 0);
+    for (int s = 0; s < 2; ++s) {
+      const std::vector<u32> want = coloured(raw[s], n.gpu);
+      CHECK(want != raw[s]);
+      CHECK(copy_screen(n.gpu.framebuffer(s)) == want);
+      CHECK(n.gpu.uncoloured_frame(s) != n.gpu.framebuffer(s) && copy_screen(n.gpu.uncoloured_frame(s)) == raw[s]);
+    }
+    // Colour off, no frame since: the last frame was coloured, so the kept one is still its source.
+    sh::select_colour(n.gpu, table, "off", sh::Tone::None);
+    if (table.finish()) sh::colour_committed(n.gpu, table);
+    CHECK(!n.gpu.colour_active());
+    for (int s = 0; s < 2; ++s) CHECK(copy_screen(n.gpu.uncoloured_frame(s)) == raw[s]);
+    run_frame(n, 3);
+    for (int s = 0; s < 2; ++s) CHECK(n.gpu.uncoloured_frame(s) == n.gpu.framebuffer(s) && copy_screen(n.gpu.framebuffer(s)) == raw[s]);
+    // Keep off: nothing is kept, the framebuffer is the answer.
+    sh::select_colour(n.gpu, table, name, sh::Tone::None);
+    if (table.finish()) sh::colour_committed(n.gpu, table);
+    n.gpu.set_keep_uncoloured(false);
+    run_frame(n, 3);
+    for (int s = 0; s < 2; ++s) CHECK(n.gpu.uncoloured_frame(s) == n.gpu.framebuffer(s));
+    n.gpu.set_colour_timing(false);
+    n.gpu.take_colour_ns();
+    run_frame(n, 3);
+    CHECK(n.gpu.take_colour_ns() == 0);
+  }
+}
+
+// select_colour/colour_committed: the core holds one colour at a time, a
+// table goes on only once built, a stale build never lands, and a cancel
+// leaves a kernel profile alone.
+void test_colour_handoff() {
+  ds::NDS n;
+  Gpu& g = n.gpu;
+  sh::ColourTable table;
+  const auto one = [&] { return !(g.colour_table_lut() && g.colour_profile() != ds::gpu::ColourProfile::Off); };
+  const auto commit = [&] { if (table.finish()) sh::colour_committed(g, table); };
+  // Boot: a table profile reaches the core through finish().
+  sh::select_colour(g, table, "bold", sh::Tone::None);
+  CHECK(g.colour_table_lut() == nullptr);
+  CHECK(table.finish());
+  sh::colour_committed(g, table);
+  CHECK(g.colour_table_lut() == table.lut() && table.colour() == sh::Colour::Bold && one());
+  // Table to kernel: at once, the table off the core.
+  sh::select_colour(g, table, "nds", sh::Tone::None);
+  CHECK(g.colour_profile() == ds::gpu::ColourProfile::Nds && g.colour_table_lut() == nullptr && one());
+  commit();
+  CHECK(g.colour_profile() == ds::gpu::ColourProfile::Nds && g.colour_table_lut() == nullptr);
+  // Kernel to table: the kernel stays until the build is committed, then the swap is one step.
+  sh::select_colour(g, table, "ds_classic", sh::Tone::None);
+  CHECK(g.colour_profile() == ds::gpu::ColourProfile::Nds && g.colour_table_lut() == nullptr);
+  commit();
+  CHECK(g.colour_profile() == ds::gpu::ColourProfile::Off && g.colour_table_lut() == table.lut() && table.colour() == sh::Colour::DsClassic && one());
+  // A table still building, then a kernel profile: the build never lands.
+  sh::select_colour(g, table, "vivid", sh::Tone::None);
+  sh::select_colour(g, table, "nds_lite", sh::Tone::None);
+  CHECK(g.colour_profile() == ds::gpu::ColourProfile::NdsLite && g.colour_table_lut() == nullptr);
+  commit();
+  CHECK(g.colour_profile() == ds::gpu::ColourProfile::NdsLite && g.colour_table_lut() == nullptr && table.lut() == nullptr && one());
+  // A tone takes any profile to the table.
+  sh::select_colour(g, table, "nds", sh::Tone::ZfastGamma);
+  commit();
+  CHECK(g.colour_table_lut() && table.colour() == sh::Colour::Nds && table.tone() == sh::Tone::ZfastGamma && one());
+  // ds_lite is nds_lite.
+  sh::select_colour(g, table, "ds_lite", sh::Tone::None);
+  CHECK(g.colour_profile() == ds::gpu::ColourProfile::NdsLite && g.colour_table_lut() == nullptr);
+  commit();
+  // Off is off everywhere.
+  sh::select_colour(g, table, "off", sh::Tone::None);
+  commit();
+  CHECK(!g.colour_active() && g.colour_profile() == ds::gpu::ColourProfile::Off && !g.colour_table_lut());
+}
+
+// Paused, no frame is drawn: the backdrop is the kept frame in what the core
+// holds now, never a table it no longer does.
+void test_paused_preview() {
+  ds::NDS n;
+  frame_setup(n);
+  run_frame(n, 9);
+  const std::vector<u32> raw = copy_screen(n.gpu.framebuffer(0));
+  n.gpu.set_keep_uncoloured(true);
+  sh::ColourTable table;
+  const auto commit = [&] { if (table.finish()) sh::colour_committed(n.gpu, table); };
+  sh::select_colour(n.gpu, table, "ds_classic", sh::Tone::None);
+  commit();
+  run_frame(n, 9);
+  const std::vector<u32> classic = copy_screen(n.gpu.framebuffer(0));
+  CHECK(classic != raw);
+  std::vector<u32> out(raw.size());
+  // Table to kernel, no frame: the kernel's colours.
+  sh::select_colour(n.gpu, table, "nds", sh::Tone::None);
+  sh::recolour_frame(n.gpu.uncoloured_frame(0), out.data(), n.gpu);
+  std::vector<u32> want = raw;
+  for (u32 y = 0; y < SCREEN_H; ++y) ds::gpu::kern::active::colour_correct(*n.gpu.colour_lut(), &want[y * SCREEN_W]);
+  CHECK(out == want && out != classic);
+  // Kernel to table, built and committed, no frame: the new table's colours.
+  sh::select_colour(n.gpu, table, "vivid", sh::Tone::None);
+  commit();
+  sh::recolour_frame(n.gpu.uncoloured_frame(0), out.data(), n.gpu);
+  for (u32 y = 0; y < SCREEN_H; ++y) sh::colour_line(table.lut(), &raw[y * SCREEN_W], &want[y * SCREEN_W]);
+  CHECK(out == want);
+  // Table to off, before any commit: a plain copy.
+  sh::select_colour(n.gpu, table, "off", sh::Tone::None);
+  sh::recolour_frame(n.gpu.uncoloured_frame(0), out.data(), n.gpu);
+  CHECK(out == raw);
 }
 
 // ---- glow ----------------------------------------------------------------------
@@ -587,11 +827,7 @@ void test_glow_scaler() {
   const std::vector<u32> img = test_image(17);
   const u32 W = 640, H = 480;
   const std::vector<u16> xr = nearest_xrun(W, 0, W);
-  sh::ColourTable colour;
-  colour.stage(sh::Colour::Gba, sh::Tone::None);
-  colour.finish();
-  std::vector<u32> pre(img.size());
-  colour.apply(img.data(), pre.data(), img.size());
+  const std::vector<u32>& pre = img;
   for (int radius = 1; radius <= sh::GLOW_MAX_RADIUS; ++radius) {
     sh::GlowFilter f, g;
     const sh::GlowSpec spec = sh::glow_spec(sh::Glow::Halation, "0.5", std::to_string(radius), "auto", false);
@@ -604,7 +840,6 @@ void test_glow_scaler() {
       ds::NDS n;
       Gpu::ScaleTarget t{pass ? b.data() : a.data(), W, H, xr.data()};
       if (pass) {
-        t.colour_lut = colour.lut(); t.colour = sh::colour_line;
         t.filter_delay = f.delay(); t.filter_state = &f;
         t.filter_push = sh::GlowFilter::push_hook; t.filter_pull = sh::GlowFilter::pull_hook;
       }
@@ -1055,6 +1290,11 @@ int main() {
   test_crt();
   test_scaler();
   test_colour_comes_first();
+  test_kernel_profiles();
+  test_colour_path();
+  test_output_stage();
+  test_colour_handoff();
+  test_paused_preview();
   test_glow_spec();
   test_glow_maths();
   test_glow_scaler();
