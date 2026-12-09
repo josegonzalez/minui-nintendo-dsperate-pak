@@ -107,6 +107,17 @@ load test_helper
     [[ "$output" == *"-DDSPERATE_VULKAN=OFF"* ]]
 }
 
+@test "3D stays on the software raster" {
+    # Upstream builds its OpenGL ES raster by default; the pak keeps it off, and
+    # patch 0007 lets upstream's stub for that case compile.
+    mk DSP_CMAKE_COMMON
+    [[ "$output" == *"-DDSPERATE_GLES=OFF"* ]]
+    p="$REPO_ROOT/patches/0007-gles-off-stub.patch"
+    [ -f "$p" ]
+    grep -q '^-u32\* Lean::span_buffer() { return nullptr; }$' "$p"
+    ! grep -q "new file mode" "$p"
+}
+
 @test "the shipping build requires the recompiler and the NEON kernels" {
     mk DSP_CMAKE_COMMON
     [[ "$output" == *"-DDSPERATE_JIT=ON"* ]]
@@ -178,17 +189,18 @@ load test_helper
     [ "$output" = '$(nproc)' ]
     run make -C "$REPO_ROOT" --no-print-directory print-DSP_JOBS JOBS=4
     [ "$output" = "DSP_JOBS=4" ]
-    # Both container builds take it; nothing hardcodes nproc any more.
-    [ "$(grep -c -- '-j$(DSP_JOBS)' "$REPO_ROOT/Makefile")" -eq 2 ]
+    # Every container build takes it (the platforms', ctest's and the
+    # screenshots'); nothing hardcodes nproc any more.
+    [ "$(grep -c -- '-j$(DSP_JOBS)' "$REPO_ROOT/Makefile")" -eq 3 ]
     ! grep -q -- '-j\$\$(nproc)' "$REPO_ROOT/Makefile"
 }
 
-@test "the ctest build links std::filesystem for GCC 8" {
-    # The test executables use std::filesystem through the core but do not link
-    # stdc++fs, which GCC 8 keeps in a separate library: ctest fails to link
-    # without it. The shipping binary gets it from upstream, so only ctest adds it.
+@test "the ctest build links pthread, and std::filesystem comes from upstream" {
+    # Upstream links stdc++fs PUBLIC on the core for GCC < 9 since v3.2.0, so
+    # every test gets it; naming it again here is no longer needed. pthread
+    # still is: neither the core nor the tests link Threads::Threads.
     mk DSP_CTEST_LIBS
-    [[ "$output" == *"-lstdc++fs"* ]]
+    [[ "$output" != *"stdc++fs"* ]]
     [[ "$output" == *"-lpthread"* ]]
     grep -q 'CMAKE_CXX_STANDARD_LIBRARIES="$(DSP_CTEST_LIBS)"' "$REPO_ROOT/Makefile"
 }
@@ -301,6 +313,18 @@ load test_helper
     done
 }
 
+@test "the one-stick profile tilts with its only stick" {
+    # Upstream's motion_stick defaults to the right stick, which a one-stick
+    # handheld does not have.
+    sed -n '/^\[slot2\]/,/^\[/p' "$REPO_ROOT/config/dsperate/one-stick.ini" | grep -q '^motion_stick = left$'
+}
+
+@test "the profiles use the pen keys upstream reads" {
+    # stylus_dpad still reads, but upstream renamed it stylus_hold in v4.0.0.
+    ! grep -q '^stylus_dpad' "$REPO_ROOT"/config/dsperate/*.ini
+    grep -q '^stylus_hold = +righttrigger$' "$REPO_ROOT/config/dsperate/no-sticks.ini"
+}
+
 @test "every profile binds only the swap, pip and switcher chords" {
     for f in "$REPO_ROOT"/config/dsperate/*.ini; do
         chords="$(sed -n '/^\[padhotkeys\]/,/^\[/p' "$f" | grep '^[a-z_.]* = mod+' | cut -d' ' -f1 | sort | tr '\n' ' ')"
@@ -375,10 +399,25 @@ shortcut_table() {
     grep -q '^+add_test(NAME minui_shader COMMAND test_minui_shader)$' "$p"
     mk CTEST_EXCLUDE
     [[ "$output" != *shader* ]]
-    # Every key documented in the reference config the pak ships.
+    # Every key documented in the reference config the pak ships; colour is
+    # upstream's line, rewritten with the profiles the pak adds.
     for key in "preset = off" "colour = off" "scaling = off" "filter = off" "pattern = off" "glow = auto" "curve = off"; do
         grep -q "^+# $key" "$p" || return 1
     done
+    grep -q '^-# colour = off' "$p"
+    grep -q 'nds_lite' "$p"
+    # COLOUR is upstream's: its row grows, its output stage draws it, by the
+    # kernel or the pak's table, and the menu applies it through the shaders.
+    grep -q '^+  pick("video.colour", N_("COLOUR"), kColourProfile, shader::kColourCount,' "$p"
+    ! grep -q '"video.colour", "COLOUR", shader::kColours' "$p"
+    grep -q '^+    if (is("video.colour")) { host.reshade(); return; }$' "$p"
+    ! grep -q '^+.*apply_colour(' "$p"
+    grep -q '^+  void set_colour_table(const u32\* lut, ColourLine line);$' "$p"
+    for m in Natural Gba PocketGreen Amber WarmPaper CoolCrisp; do
+        grep -q "^+  $m, " "$p" || return 1
+    done
+    # The pak's scaler effects stay off the menu's pages and the plain small screen.
+    grep -q '^+      if (!(plain || target\[i\].plain)) {$' "$p"
     # GLOW holds lines back through a filter in front of the rest of the scaler.
     grep -q '^+void Gpu::emit_line(int screen, u32 line, const u32\* src) {$' "$p"
 }
@@ -408,28 +447,28 @@ shortcut_table() {
     grep -q 'cp THIRD_PARTY.md $(DIST)/THIRD_PARTY.md' "$REPO_ROOT/Makefile"
 }
 
-@test "the GCC 8 workarounds are still present" {
-    # Both are compiler bugs, not upstream ones: drop them when the toolchain
-    # moves past GCC 8, not before.
-    [ -f "$REPO_ROOT/patches/0002-gcc8-neon-scale-row-grid-miscompile.patch" ]
-    [ -f "$REPO_ROOT/patches/0005-gcc8-lto-layout-fp-contract.patch" ]
+@test "the licences of what upstream vendors ship with the pak" {
+    grep -q 'cp $(SRC)/DSperate/src/core/dsp/faad2/COPYING $(DIST)/LICENSE.faad2' "$REPO_ROOT/Makefile"
+    grep -q 'cp $(SRC)/DSperate/src/core/dsp/teakra/LICENSE $(DIST)/LICENSE.teakra' "$REPO_ROOT/Makefile"
+    for who in "Nero AG" "Weiyi Wang" melonDS shocoman; do
+        grep -q "$who" "$REPO_ROOT/THIRD_PARTY.md" || return 1
+    done
 }
 
-@test "the layout LTO workaround is scoped to GCC 8" {
-    # GCC 9 and later keep -ffp-contract=off across LTO, so only GCC 8 should
-    # lose the inlining.
-    p="$REPO_ROOT/patches/0005-gcc8-lto-layout-fp-contract.patch"
-    grep -q '^+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)' "$p"
-    grep -q '^+  set_property(SOURCE layout.cpp APPEND PROPERTY COMPILE_OPTIONS "-fno-lto")' "$p"
-    ! grep -q "new file mode" "$p"
+@test "the GCC 8 workaround is still present" {
+    # A compiler bug, not an upstream one: drop it when the toolchain moves
+    # past GCC 8, not before.
+    [ -f "$REPO_ROOT/patches/0002-gcc8-neon-scale-row-grid-miscompile.patch" ]
 }
 
 @test "patches upstream has absorbed are gone" {
     # 0001: the constexpr-in-nested-lambda rewrite landed upstream in v2.0.0.
     # 0004: upstream's quit_early now closes the display on every early return.
-    # Either would fail to apply, which the clone rule treats as fatal.
+    # 0005: upstream compiles layout.cpp without LTO on GCC < 9 since v3.2.0.
+    # Any would fail to apply, which the clone rule treats as fatal.
     [ ! -f "$REPO_ROOT/patches/0001-gcc8-constexpr-in-nested-lambda.patch" ]
     [ ! -f "$REPO_ROOT/patches/0004-restore-display-on-early-exit.patch" ]
+    [ ! -f "$REPO_ROOT/patches/0005-gcc8-lto-layout-fp-contract.patch" ]
 }
 
 @test "the MinUI integration patch is present and adds no files" {
@@ -443,6 +482,19 @@ shortcut_table() {
     # no reason to carry an image encoder of our own.
     ! grep -q "write_bmp" "$p"
     [ ! -f "$REPO_ROOT/overlay/minui_bmp.cpp" ]
+    # The Controls page labels every action; a missing one is a null label.
+    grep -q '^+  N_("GAME SWITCHER")' "$p"
+    # A failed screenshot is always said.
+    grep -q 'Screenshot not saved' "$p"
+}
+
+@test "the shader actions have Controls page labels" {
+    # kActionLabels is file-local to input.cpp, whose test is excluded, so the
+    # patch is checked instead.
+    p="$REPO_ROOT/patches/0006-shaders.patch"
+    for l in "COLOUR NEXT" "COLOUR PREV" "PATTERN NEXT" "PATTERN PREV" "PRESET NEXT" "PRESET PREV"; do
+        grep -q "N_(\"$l\")" "$p" || return 1
+    done
 }
 
 @test "bump-version refuses to run without a version" {
@@ -464,12 +516,17 @@ shortcut_table() {
 @test "screenshots render the shipping menu, with fonts from pinned commits" {
     grep -q '^screenshots: clone verify-pin$' "$REPO_ROOT/Makefile"
     [ -f "$REPO_ROOT/scripts/render-menu.cpp" ]
-    # The real menu is linked, not a copy of it.
-    grep -q 'src/frontend/sdl/minui_menu.cpp' "$REPO_ROOT/Makefile"
-    # And the shaders, through the core's pow.
-    grep -q 'src/frontend/sdl/minui_shader.cpp' "$REPO_ROOT/Makefile"
-    grep -q 'src/frontend/sdl/minui_resample.cpp' "$REPO_ROOT/Makefile"
-    grep -q 'src/core/gpu/pow_compat.c' "$REPO_ROOT/Makefile"
+    # The real menu is linked, not a copy of it, with the shaders, against the
+    # patched tree's own libraries, built without LTO.
+    c="$REPO_ROOT/scripts/screenshots/CMakeLists.txt"
+    [ -f "$c" ]
+    grep -q 'add_subdirectory(${DSPERATE_SRC} dsperate EXCLUDE_FROM_ALL)' "$c"
+    for f in minui_menu.cpp minui_shader.cpp minui_resample.cpp menu.cpp ui_font.cpp settings.cpp; do
+        grep -q "\${_sdl}/$f" "$c" || return 1
+    done
+    grep -q 'target_link_libraries(render-menu PRIVATE dsperate_frontend_video dsperate_core dsperate_i18n)' "$c"
+    grep -q 'cmake -S /build/scripts/screenshots -B $$C $(DSP_CMAKE_COMMON)' "$REPO_ROOT/Makefile"
+    grep -q -- '-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF' "$REPO_ROOT/Makefile"
     grep -q '#include "frontend/sdl/minui_menu.h"' "$REPO_ROOT/scripts/render-menu.cpp"
     # The fonts are fetched at an exact commit and never vendored.
     for v in MINUI_FONT_URL NEXTUI_FONT_URL; do

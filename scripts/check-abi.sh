@@ -24,7 +24,7 @@ rc=0
 for bin in "$@"; do
     echo "== $bin"
 
-    if ! "$READELF" -h "$bin" | grep -q 'Machine:.*AArch64'; then
+    if ! grep -q 'Machine:.*AArch64' < <("$READELF" -h "$bin"); then
         echo "  FAIL: not an AArch64 object"
         rc=1
         continue
@@ -41,12 +41,12 @@ for bin in "$@"; do
         rc=1
     fi
 
-    if "$READELF" -d --wide "$bin" | grep -q 'NEEDED.*libstdc++'; then
+    if grep -q 'NEEDED.*libstdc++' < <("$READELF" -d --wide "$bin"); then
         echo "  FAIL: NEEDED libstdc++.so.6"
         rc=1
     fi
 
-    if "$READELF" -V --wide "$bin" | grep -q 'GLIBC_PRIVATE'; then
+    if grep -q 'GLIBC_PRIVATE' < <("$READELF" -V --wide "$bin"); then
         echo "  FAIL: references GLIBC_PRIVATE"
         rc=1
     fi

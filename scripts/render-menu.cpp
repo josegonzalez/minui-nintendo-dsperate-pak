@@ -10,6 +10,10 @@
 // game, fake settings, bindings, cheats and achievements, and a battery at
 // three quarters. The menu itself is the code that ships.
 //
+// The pickers the frontend raises before a game starts (which save file,
+// which GBA cartridge) are drawn too, through minui_draw_picker, which reads
+// the look from the MINUI_* environment as the frontend's call does.
+//
 // It also draws one stand-in DS screen through every SHADER PRESET and each
 // SCALING, FILTER, GLOW and CURVE (minui_shader.h, minui_resample.h), with the
 // tables that ship, the way the scanline tiers apply them, as
@@ -128,6 +132,9 @@ struct Cheats {
     add("Easy", 1, false, false);
     add("Normal", 1, true, false);
     add("Hard", 1, false, false);
+    // An analog patch, which the Analog page lists rather than Cheats.
+    add("Analog Stick (CPAD)", -1, true, false);
+    codes.back().analog = true;
   }
 };
 
@@ -209,7 +216,13 @@ std::vector<u32> shade_frame(const std::vector<u32>& ds_px, int w, int h, const 
   table.stage(pr.colour, sh::pattern_tone(pr.pattern));
   table.finish();
   std::vector<u32> coloured(ds_px.size()), filtered(ds_px.size()), src(ds_px.size());
-  table.apply(ds_px.data(), coloured.data(), coloured.size());
+  // A line at a time, as the core's output stage runs it. The table is exact
+  // for every profile, so it stands in for upstream's kernel too.
+  if (const u32* lut = table.lut()) {
+    for (size_t i = 0; i < ds_px.size(); i += ds::SCREEN_W) sh::colour_line(lut, ds_px.data() + i, coloured.data() + i);
+  } else {
+    coloured = ds_px;
+  }
   sh::NeighbourFilter filter;
   filter.configure(pr.filter);
   if (filter.on()) filter.frame(coloured.data(), filtered.data());
@@ -313,8 +326,9 @@ int main(int argc, char** argv) {
         ++written;
       };
       // Walks from the root: Continue, Save, Load, Options, Quit; Options is
-      // Emulation, Visual FX, Layout, Controls, Shortcuts, DS Options,
-      // Cheats, Achievements, Manage Save Slots, Save Changes, Reset Game.
+      // Emulation, Visual FX, Layout, Controls, Analog, Shortcuts, DS
+      // Options, Cheats, Achievements, Manage Save Slots, Save Changes,
+      // Reset Game.
       const auto options_row = [&](int row) {
         m.set_slot(1);
         m.set_open(true);
@@ -334,8 +348,8 @@ int main(int argc, char** argv) {
       options_row(0);
       shot("options");
       const struct { int row; const char* scene; } pages[] = {
-        {0, "emulation"}, {1, "visual-fx"}, {2, "layout"}, {3, "controls"}, {4, "shortcuts"},
-        {5, "ds-options"}, {6, "cheats"}, {7, "achievements"}, {8, "manage-save-slots"},
+        {0, "emulation"}, {1, "visual-fx"}, {2, "layout"}, {3, "controls"}, {4, "analog"}, {5, "shortcuts"},
+        {6, "ds-options"}, {7, "cheats"}, {8, "achievements"}, {9, "manage-save-slots"},
       };
       for (const auto& p : pages) {
         options_row(p.row);
@@ -352,15 +366,48 @@ int main(int argc, char** argv) {
       shot("shaders");
       m.input(press(B::BTN_B));
       for (int i = 0; i <= link; ++i) m.input(press(B::BTN_UP));
-      options_row(7);
+      // The Analog page's COMPATIBLE CHEATS.
+      options_row(4);
+      m.input(press(B::BTN_A));
+      m.input(press(B::BTN_A));
+      shot("analog-cheats");
+      options_row(8);
       m.input(press(B::BTN_A));
       m.input(press(B::BTN_DOWN));
       m.input(press(B::BTN_A));
       shot("achievement-list");
-      options_row(5);
+      // The keyboard on the nickname, on each of its three layers: the
+      // default name is mixed case, so it opens on lowercase.
+      options_row(6);
       m.input(press(B::BTN_A));
       m.input(press(B::BTN_A));
-      shot("name-editor");
+      m.input(press(B::BTN_DOWN));
+      m.input(press(B::BTN_RIGHT));
+      shot("keyboard-lowercase");
+      m.input(press(B::BTN_L));
+      shot("keyboard-capitals");
+      m.input(press(B::BTN_R));
+      shot("keyboard-symbols");
+      m.input(press(B::BTN_B));
+
+      // The pickers before a game starts, as the frontend calls them, the
+      // look from the environment as launch.sh would set it.
+      ::setenv("MINUI_STYLE", look.nextui ? "nextui" : "minui", 1);
+      ::setenv("MINUI_FONT", look.font.c_str(), 1);
+      const auto picker = [&](const char* scene, const char* title, const char* note, const std::vector<std::string>& rows,
+                              int sel, bool remember, const char* hint) {
+        game_frame(px, w, h);
+        ds::sdl::minui_draw_picker(canvas, title, note, rows, sel, remember, "DON'T ASK AGAIN FOR THIS GAME", hint, 0);
+        const std::string path = out + "/" + look.name + "-" + std::to_string(w) + "x" + std::to_string(h) + "-" + scene + ".png";
+        if (!save_png(px, w, h, path)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); std::exit(1); }
+        ++written;
+      };
+      picker("picker-save-file", "SAVE FILE", "THIS GAME HAS MORE THAN ONE SAVE",
+             {"RAW (.SAV)", "DRASTIC (.DSV)", "RETROARCH (.SRM)"}, 0, false, "A USE THIS SAVE   B THE NEWEST");
+      picker("picker-gba-cartridge", "GBA CARTRIDGE", "THIS GAME SUPPORTS THESE",
+             {"POKEMON RUBY", "POKEMON SAPPHIRE", "POKEMON EMERALD", "NO GBA GAME"}, 4, true, "A INSERT   B NO GBA GAME");
+      ::unsetenv("MINUI_STYLE");
+      ::unsetenv("MINUI_FONT");
 
       // The notice a layout hotkey raises, over the undimmed game: as it
       // holds, and half way through its fade.

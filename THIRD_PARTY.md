@@ -1,6 +1,6 @@
 # Third-party work
 
-The Visual FX page's SHADER PRESET row and its Shaders page port other people's screen shaders to the CPU. The port is `overlay/minui_shader.{h,cpp}` and `overlay/minui_resample.{h,cpp}`, GPL-3.0-or-later like the rest of the DSperate binary it is built into (`LICENSE.DSperate`). These are the shaders it comes from, who wrote them and under what licence.
+The Visual FX page's SHADER PRESET row and its Shaders page port other people's screen shaders to the CPU. The port is `overlay/minui_shader.{h,cpp}` and `overlay/minui_resample.{h,cpp}`, GPL-3.0-or-later like the rest of the DSperate binary it is built into (`LICENSE.DSperate`). Patch 0006 also writes six of the COLOUR profiles (`natural`, `gba`, `pocket_green`, `amber`, `warm_paper` and `cool_crisp`) as models in DSperate's own colour correction, `src/core/gpu/colour.cpp`. These are the shaders it comes from, who wrote them and under what licence.
 
 | Shader | Authors | Licence | Used for |
 | --- | --- | --- | --- |
@@ -38,3 +38,14 @@ edge1pixel, stock, aa-shader-4.0, waterpaint, scanline and retro-v2 carry no lic
 PATTERN `crt`, its beam spread and the GLOW row are written for this pak and come from none of these, though `crt`'s stripes are box-filtered the way rgds-core's `ds_classic` and `vivid_lcd` box-filter theirs.
 
 The GPL-2.0-or-later shaders are used under the "or later" terms, as GPL-3.0, and the GPL ones that state no version under GPL-3.0. The libretro originals are in [libretro/glsl-shaders](https://github.com/libretro/glsl-shaders). lcd1x and zfast_lcd are ported with the constants rgds-core gives them (`BRIGHTEN_SCANLINES 24`, `BRIGHTEN_LCD 6`, `BORDERMULT 16`).
+
+## Inside DSperate
+
+DSperate vendors other people's code too, compiled into the same binary. Since v4.0.0 that includes the DSi's DSP and a database of analog controls cheats. Upstream credits each in its source tree (`src/core/dsp/README.md`, `src/core/cheat/analog_db/README.md`); the pak ships the licences that call for their text beside `LICENSE.DSperate`.
+
+| Component | Authors | Licence | Shipped as |
+| --- | --- | --- | --- |
+| FAAD2 2.11.2, cut down to the AAC-LC decoder the DSi Sound app's DSP program needs | Code from FAAD2 is copyright (c) Nero AG, www.nero.com | GPL-2.0-or-later | `LICENSE.faad2` |
+| teakra, the TeakLite II DSP interpreter, as melonDS carries it | Weiyi Wang | MIT | `LICENSE.teakra` |
+| The DSP's high-level rewrites of the SDK's AAC, G711 and graphics programs (`DSP_HLE`) | The melonDS team | GPL-3.0 | `LICENSE.DSperate` |
+| The analog controls cheats (`usrcheat-analog.dat`) | shocoman's codes, converted for emulators by bmpriest's ds-emu-dac | The codes carry no licence and are not covered by DSperate's GPLv3; upstream redistributes them as their author published them, for cheat databases to ship with credit. ds-emu-dac is MIT | Built into the binary, credited here |

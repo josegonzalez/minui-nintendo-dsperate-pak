@@ -73,12 +73,14 @@ if [ -f "${PREFIX_LOCAL:-/nonexistent}/lib/pkgconfig/sdl2.pc" ]; then
 fi
 export DSP_SDL_LDFLAGS
 
-# input.cpp reads SDL_TouchFingerEvent.windowID unguarded, which landed in
-# 2.0.12. With DSPERATE_WAYLAND=OFF the 2.0.22 SDL_SysWMinfo::wl.xdg_toplevel
-# requirement does not apply, so 2.0.12 is the real floor. Fail here rather than
-# at a compile error fifteen minutes into the build.
-if ! pkg-config --atleast-version=2.0.12 sdl2; then
-    echo "docker-env: error: sdl2 is $(pkg-config --modversion sdl2 2>/dev/null || echo missing), need >= 2.0.12" >&2
+# Upstream calls SDL_GetTicks64 and SDL_GameControllerHasRumble unguarded,
+# which landed in 2.0.18 (and SDL_GameControllerHasAxis and the touch event's
+# windowID earlier still). With DSPERATE_WAYLAND=OFF the 2.0.22
+# SDL_SysWMinfo::wl.xdg_toplevel requirement does not apply, so 2.0.18 is the
+# real floor. Fail here rather than at a compile error fifteen minutes into
+# the build.
+if ! pkg-config --atleast-version=2.0.18 sdl2; then
+    echo "docker-env: error: sdl2 is $(pkg-config --modversion sdl2 2>/dev/null || echo missing), need >= 2.0.18" >&2
     exit 1
 fi
 

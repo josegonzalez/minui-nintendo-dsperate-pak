@@ -120,8 +120,11 @@ u64 now_ns() {
 
 } // namespace
 
+std::string canonical_colour(const std::string& v) { return v == "ds_lite" ? "nds_lite" : v; }
+
 bool parse_colour(const std::string& v, Colour& out) {
-  for (u8 i = 0; i < kColourCount; ++i) if (v == kColours[i].value) { out = static_cast<Colour>(i); return true; }
+  const std::string name = canonical_colour(v);
+  for (u8 i = 0; i < kColourCount; ++i) if (name == kColours[i].value) { out = static_cast<Colour>(i); return true; }
   out = Colour::Off;
   return false;
 }
@@ -207,7 +210,7 @@ void colour_of(Colour k, Tone tone, const double in[3], double out[3]) {
     panel(c, m, 2.45, lo, hi);
     break;
   }
-  case Colour::DsLite: {
+  case Colour::NdsLite: {
     static const double m[9] = {0.90, 0.08, 0.02, 0.05, 0.89, 0.06, 0.03, 0.07, 0.90};
     static const double lo[3] = {0.025, 0.03, 0.04}, hi[3] = {0.97, 0.98, 1.0};
     panel(c, m, 2.3, lo, hi);
@@ -251,15 +254,14 @@ void colour_of(Colour k, Tone tone, const double in[3], double out[3]) {
   }
 }
 
+// Timed by the core (Gpu::set_colour_timing), with the kernel's pass.
 void colour_line(const u32* lut, const u32* src, u32* dst) {
-  const u64 t0 = timing_on() ? now_ns() : 0;
   u32 was = ~src[0], is = 0;
   for (u32 i = 0; i < SCREEN_W; ++i) {
     const u32 c = src[i];
     if (c != was) { was = c; is = lut[colour_index(c)]; }
     dst[i] = is;
   }
-  if (t0) g_colour_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
 }
 
 ColourTable::~ColourTable() { stop(); }
@@ -304,22 +306,53 @@ bool ColourTable::commit() {
   return true;
 }
 
-void ColourTable::finish() {
+bool ColourTable::finish() {
   if (build_.joinable()) build_.join();
-  commit();
+  return commit();
 }
 
-void ColourTable::apply(const u32* src, u32* dst, size_t n) const {
-  const u32* lut = this->lut();
-  if (!lut) { if (dst != src) std::memcpy(dst, src, n * sizeof(u32)); return; }
-  const u64 t0 = timing_on() ? now_ns() : 0;
-  u32 was = n ? ~src[0] : 0, is = 0;
-  for (size_t i = 0; i < n; ++i) {
-    const u32 c = src[i];
-    if (c != was) { was = c; is = lut[colour_index(c)]; }
-    dst[i] = is;
+ColourPath colour_path(const std::string& value, Tone tone) {
+  const std::string name = canonical_colour(value);
+  if (tone == Tone::None) {
+    if (name == "off") return ColourPath::None;
+    gpu::ColourProfile p;
+    if (gpu::parse_colour_profile(name, p)) return ColourPath::Kernel;
   }
-  if (t0) g_colour_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+  return ColourPath::Table;
+}
+
+void select_colour(gpu::Gpu& gpu, ColourTable& table, const std::string& value, Tone tone) {
+  const ColourPath path = colour_path(value, tone);
+  if (path == ColourPath::Table) {
+    Colour c;
+    parse_colour(value, c);   // unknown: Off, the tone alone
+    if (!table.wants(c, tone)) table.stage(c, tone);
+    return;
+  }
+  if (!table.wants(Colour::Off, Tone::None)) table.stage(Colour::Off, Tone::None);   // a build in flight never lands
+  gpu.set_colour_table(nullptr, nullptr);
+  gpu::ColourProfile p = gpu::ColourProfile::Off;
+  if (path == ColourPath::Kernel) gpu::parse_colour_profile(canonical_colour(value), p);
+  gpu.set_colour_profile(p);
+}
+
+void colour_committed(gpu::Gpu& gpu, const ColourTable& table) {
+  if (const u32* lut = table.lut()) {
+    gpu.set_colour_table(lut, colour_line);
+    gpu.set_colour_profile(gpu::ColourProfile::Off);
+  } else {
+    gpu.set_colour_table(nullptr, nullptr);
+  }
+}
+
+void recolour_frame(const u32* src, u32* dst, const gpu::Gpu& gpu) {
+  constexpr size_t n = static_cast<size_t>(SCREEN_W) * SCREEN_H;
+  if (dst != src) std::memcpy(dst, src, n * sizeof(u32));
+  if (const u32* lut = gpu.colour_table_lut()) {
+    for (u32 y = 0; y < SCREEN_H; ++y) colour_line(lut, dst + y * SCREEN_W, dst + y * SCREEN_W);
+  } else if (gpu.colour_on_cpu()) {
+    for (u32 y = 0; y < SCREEN_H; ++y) gpu::kern::active::colour_correct(*gpu.colour_lut(), dst + y * SCREEN_W);
+  }
 }
 
 // ---- pattern ---------------------------------------------------------------
@@ -890,6 +923,7 @@ bool timing_on() {
   return on;
 }
 
+void timing_add_colour(u64 ns) { g_colour_ns.fetch_add(ns, std::memory_order_relaxed); }
 void timing_add_scaling(u64 ns) { g_scaling_ns.fetch_add(ns, std::memory_order_relaxed); }
 void timing_add_filter(u64 ns) { g_filter_ns.fetch_add(ns, std::memory_order_relaxed); }
 void timing_add_curve(u64 ns) { g_curve_ns.fetch_add(ns, std::memory_order_relaxed); }

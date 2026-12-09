@@ -8,9 +8,11 @@
 // pak's devices draw through fbdev or the Allwinner display engine, where
 // there is no GL stage to run them in, so each preset is split in two:
 //
-//  - COLOUR, a function of the pixel alone, baked into one table with an
-//    entry for each of the DS's 2^18 colours and looked up on each
-//    256-pixel DS line before it is scaled. That works on every display tier.
+//  - COLOUR, a function of the pixel alone. It is upstream's video.colour,
+//    drawn by the core's output stage on every shown line, so it works on
+//    every display tier: by upstream's kernel (core/gpu/colour.h) where that
+//    gives the profile exactly, else by one table with an entry for each of
+//    the DS's 2^18 colours, handed to the core (colour_path below).
 //  - GLOW, light spread from bright parts onto their surroundings, blurred
 //    at DS resolution after COLOUR, so it also works on every tier.
 //  - PATTERN, a function of where a panel pixel sits inside its DS pixel,
@@ -53,6 +55,8 @@
 namespace ds::sdl::shader {
 
 // The ini's names, kColours/kPatterns. False on an unknown name, with `out` Off.
+// ds_lite, the name nds_lite had before upstream took it, reads as nds_lite.
+std::string canonical_colour(const std::string& v);
 bool parse_colour(const std::string& v, Colour& out);
 bool parse_pattern(const std::string& v, Pattern& out);
 const char* colour_name(Colour c);
@@ -96,10 +100,11 @@ void colour_of(Colour c, Tone tone, const double in[3], double out[3]);
 inline u32 colour_index(u32 c) { return ((c >> 6) & 0x3F000u) | ((c >> 4) & 0xFC0u) | ((c >> 2) & 0x3Fu); }
 constexpr u32 COLOUR_ENTRIES = 1u << 18;
 
-// One line (SCREEN_W pixels) through a table: Gpu::ScaleTarget::colour.
+// One line (SCREEN_W pixels) through a table: Gpu::set_colour_table's line.
+// In place is fine: each pixel is read before it is written.
 void colour_line(const u32* lut, const u32* src, u32* dst);
 
-// The table the frontend hands the scaler, double-buffered: stage() starts
+// The table the frontend hands the core, double-buffered: stage() starts
 // building the buffer not in use on a thread of its own (a megabyte of
 // entries is several frames' work on the slower devices), and commit(),
 // called between frames when no line is in flight (the core joins at line
@@ -113,7 +118,7 @@ public:
   ~ColourTable();
   void stage(Colour c, Tone tone);
   bool commit();   // true when the table changed
-  void finish();   // stage()'s build, waited for and committed
+  bool finish();   // stage()'s build, waited for and committed; true when the table changed
   // What the last stage() asked for, committed or not.
   bool wants(Colour c, Tone tone) const {
     return pending_ ? staged_colour_ == c && staged_tone_ == tone : live_colour_ == c && live_tone_ == tone;
@@ -121,8 +126,6 @@ public:
   const u32* lut() const { return live_ < 0 ? nullptr : buf_[live_].data(); }   // null: nothing to do
   Colour colour() const { return live_colour_; }
   Tone tone() const { return live_tone_; }
-  // `n` pixels of a whole frame copy (the paths that never reach the scaler).
-  void apply(const u32* src, u32* dst, size_t n) const;
 private:
   std::vector<u32> buf_[2];
   int live_ = -1, staged_ = -1;
@@ -133,6 +136,25 @@ private:
   Colour live_colour_ = Colour::Off, staged_colour_ = Colour::Off;
   Tone live_tone_ = Tone::None, staged_tone_ = Tone::None;
 };
+
+// Which of the two draws COLOUR `value` (an ini name) under the drawn
+// pattern's tone: None for off with no tone; Kernel for a profile upstream's
+// kernel has (gpu::ColourProfile) with no tone; else Table, the exact table,
+// which is also the only one that carries a tone.
+enum class ColourPath : u8 { None, Kernel, Table };
+ColourPath colour_path(const std::string& value, Tone tone);
+// Puts `value` on the core. None and Kernel go on at once, and cancel any
+// table still being built so it cannot land later; Table is staged, and
+// what is on screen stays until colour_committed() swaps the build in.
+void select_colour(gpu::Gpu& gpu, ColourTable& table, const std::string& value, Tone tone);
+// After table.commit() or finish() returned true: the committed table on
+// the core in the kernel's place, in one step between frames, or none when
+// it was a cancel (a kernel profile is left alone).
+void colour_committed(gpu::Gpu& gpu, const ColourTable& table);
+// A frame copy (SCREEN_W * SCREEN_H) in the colour the core holds right now,
+// from `src` before colour (Gpu::uncoloured_frame): the paused menu's
+// backdrop, where no frame is drawn to show a colour just picked.
+void recolour_frame(const u32* src, u32* dst, const gpu::Gpu& gpu);
 
 // ---- pattern ---------------------------------------------------------------
 
@@ -279,6 +301,7 @@ private:
 bool timing_on();
 void timing_frame(u32 now_ms, Colour c, Scaling s, Filter f, Pattern p, Glow g, Curve v);
 // The resamplers', filters' and curve's own counters (minui_resample.cpp).
+void timing_add_colour(u64 ns);   // the core's colour pass (Gpu::take_colour_ns)
 void timing_add_scaling(u64 ns);
 void timing_add_filter(u64 ns);
 void timing_add_curve(u64 ns);

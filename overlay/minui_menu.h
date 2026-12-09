@@ -21,7 +21,9 @@
 // Two things are left to an embedded upstream Menu: the game picker a
 // cart-less firmware boot raises (a pak always boots a ROM), and everything,
 // when no MINUI_DIR names a launcher, which keeps a desktop build exactly
-// upstream's.
+// upstream's. The pickers the frontend raises before a game starts (which
+// save file, which GBA cartridge) are upstream's draw_picker in this look:
+// minui_draw_picker below.
 #pragma once
 #include "frontend/sdl/menu.h"
 #include "minui_gfx.h"
@@ -46,7 +48,7 @@ public:
   // The slots that can hold a state at all: the slot hotkeys step 0..9.
   static constexpr int kSlots = 10;
 
-  enum class Page : u8 { Root, Options, Settings, Controls, Cheats, CheevosAccount, Cheevos, TextEdit, Slots, Shortcuts };
+  enum class Page : u8 { Root, Options, Settings, Controls, Cheats, CheevosAccount, Cheevos, Keyboard, Slots, Shortcuts };
 
   // How long a notice (notify()) stays, then how long it takes to fade out.
   static constexpr u32 kNoticeHoldMs = 3000, kNoticeFadeMs = 500;
@@ -69,6 +71,13 @@ public:
   void clear_cheats_dirty();
   void set_games(const std::vector<GameEntry>* games);
   void open_games();
+  // OSperate's own: the host's Wi-Fi page, and the console and power rows
+  // its supervisor offers. Forwarded to upstream's menu, which draws the
+  // Wi-Fi page as its own modal page, as it does the game list.
+  void set_wifi_host(WifiHost* host);
+  void open_wifi();
+  void set_console_rows(bool power_cycle, int swap_to);
+  void set_quit_powers_off(bool on);
   const std::string& chosen() const;
   int  slot() const;
   int  doomed_slot() const;
@@ -138,6 +147,21 @@ public:
   static std::string display_name(const std::string& rom_path);
   // Where the player is, for tests.
   Page page() const { return stack_[depth_ - 1]; }
+  // Which settings page is up (Page::Settings), for tests: kAnalogTable for
+  // the Analog page, and whether the cheats page lists the analog codes.
+  int settings_table() const { return set_table_; }
+  bool analog_cheats() const { return cheats_analog_; }
+  // A settings row the pages leave out altogether, not even greyed out:
+  // MENU LANGUAGE, since everything the pak draws itself is English (a
+  // language set in the ini is still honoured by upstream), and BRIGHTNESS
+  // and the DSi rows when the host says their hardware or firmware is not
+  // there, which on a handheld under a launcher it never will be.
+  bool row_hidden(const Setting& s) const;
+  // The keyboard's field as it is drawn: a password shows only its last
+  // character. Empty when the keyboard is not up.
+  std::string keyboard_field() const;
+  // The settings table each settings page shows, by set_table_.
+  static constexpr int kShaderTable = 4, kAnalogTable = 5;
 
 private:
   // A row of a list page. Headings and notes are shown but never selected.
@@ -146,7 +170,7 @@ private:
     enum Kind : u8 { Item, Heading, Note } kind = Item;
     bool enabled = true;
   };
-  enum class Opt : u8 { Emulation, VisualFx, Layout, Controls, DsOptions, Cheats, Achievements, Slots, SaveChanges, Reset, Shortcuts };
+  enum class Opt : u8 { Emulation, VisualFx, Layout, Controls, DsOptions, Cheats, Achievements, Slots, SaveChanges, Reset, Shortcuts, Analog };
   enum class RootItem : u8 { Continue, Save, Load, Options, Quit };
   enum class AccountRow : u8 { SignIn, SignOut, List, Toasts, Screenshot, Encore };
   enum class EditDest : u8 { Setting, CheevosUser, CheevosPassword };
@@ -170,7 +194,7 @@ private:
   Result handle_cheats(u32 presses);
   Result handle_account(u32 presses);
   Result handle_cheevos(u32 presses);
-  Result handle_text_edit(u32 presses);
+  Result handle_keyboard(u32 presses);
   Result handle_slots(u32 presses);
   Result handle_shortcuts(u32 presses);
   void open_option(Opt o);
@@ -184,11 +208,17 @@ private:
   void clear_shortcut(int i);
   void restore_shortcuts();
   void step_setting(int dir);
+  bool have_cheats(bool analog) const;
+  void open_cheats(bool analog);
   void build_lines();
   void move_cheat_row(int delta);
   void toggle_cheat();
+  void open_keyboard(EditDest dest, const std::string& title, const std::string& text, int max);
   void open_text_edit();
   void open_credential_edit(EditDest dest);
+  // The Controls page's STYLUS SPEED row, after the bindings: upstream's
+  // pad.stylus_speed, stepped by hand since it is no settings-table row.
+  void step_stylus_speed(int dir);
   // Up/down on the current list page, wrapping as minarch's lists do. Used
   // by the buttons and the held-direction repeat alike.
   void move_list(int dir);
@@ -199,7 +229,7 @@ private:
   void draw_list(minui_gfx::Painter& p, const minui_gfx::Metrics& m, const std::string& title,
                  const std::vector<Row>& rows, int sel, int& top, const std::vector<std::string>& desc,
                  int value_w = 0) const;
-  void draw_text_edit(minui_gfx::Painter& p, const minui_gfx::Metrics& m) const;
+  void draw_keyboard(minui_gfx::Painter& p, const minui_gfx::Metrics& m) const;
   void draw_options(minui_gfx::Painter& p, const minui_gfx::Metrics& m) const;
   void draw_settings(minui_gfx::Painter& p, const minui_gfx::Metrics& m) const;
   void draw_controls(minui_gfx::Painter& p, const minui_gfx::Metrics& m) const;
@@ -212,16 +242,17 @@ private:
   int  draw_title(minui_gfx::Painter& p, const minui_gfx::Metrics& m, const std::string& text, int max_w) const;
   // The battery pill at the top right. Returns its width, 0 with no battery.
   int  draw_hardware(minui_gfx::Painter& p, const minui_gfx::Metrics& m) const;
-  // One of minarch's bottom pills: (button, hint) pairs.
-  void draw_buttons(minui_gfx::Painter& p, const minui_gfx::Metrics& m,
+  // One of minarch's bottom pills: (button, hint) pairs. Returns its width.
+  int  draw_buttons(minui_gfx::Painter& p, const minui_gfx::Metrics& m,
                     const std::vector<std::pair<std::string, std::string>>& pairs, bool right) const;
+  int  buttons_width(const minui_gfx::Metrics& m, const std::vector<std::pair<std::string, std::string>>& pairs) const;
   void draw_preview(minui_gfx::Painter& p, const minui_gfx::Metrics& m) const;
   // Wrapped onto at most `lines` lines of `max_w`, on spaces.
   std::vector<std::string> wrap(int px, const std::string& text, int max_w, int lines) const;
 
   bool active_ = false;
   Menu fallback_;
-  bool games_ = false;   // the picker is up, on fallback_
+  bool games_ = false;   // a modal page of upstream's is up on fallback_: the game picker or Wi-Fi
 
   bool open_ = false;
   bool dirty_ = false;
@@ -238,12 +269,14 @@ private:
 
   int  opt_row_ = 0;
   int  set_table_ = 0;           // which Setting table the settings page shows
-  int  set_row_[5] = {};
-  mutable int set_top_[5] = {};
+  int  set_row_[6] = {};
+  mutable int set_top_[6] = {};
   // Table 4 is the pak's Shaders (Advanced) page, opened from a row Visual FX
-  // carries after SHADER PRESET. The rows of the page shown, that link
-  // included: null for the link.
-  static constexpr int kShaderTable = 4;
+  // carries after SHADER PRESET; table 5 the Analog page, which opens with
+  // upstream's COMPATIBLE CHEATS row when the game has analog codes. The
+  // rows of the page shown, hidden rows left out and that link included:
+  // null for the link.
+  std::vector<const Setting*> page_rows() const;
   int  settings_rows() const;
   const Setting* setting_row(int i) const;
   int  link_row() const;          // the link's row on this page, or -1
@@ -260,6 +293,7 @@ private:
   std::vector<cheat::Code>* codes_ = nullptr;
   const std::vector<cheat::Group>* groups_ = nullptr;
   std::vector<Line> lines_;
+  bool cheats_analog_ = false;   // the page lists the analog codes, not the others
   int  cheat_row_ = 0;
   mutable int cheat_top_ = 0;
   bool cheats_dirty_ = false;
@@ -272,8 +306,10 @@ private:
 
   bool net_session_ = false;
 
-  std::string edit_key_, edit_label_, edit_buf_;
-  int  edit_pos_ = 0, edit_table_ = 0, edit_max_ = 0;
+  // The keyboard: what it is for, its title, the text so far, and the key
+  // under the cursor on which of its three layers.
+  std::string edit_key_, edit_label_, kb_text_;
+  int  edit_max_ = 0, kb_row_ = 0, kb_col_ = 0, kb_layer_ = 0;
   EditDest edit_dest_ = EditDest::Setting;
   std::string pending_user_;   // between the two sign-in prompts; the password is never kept
 
@@ -312,5 +348,16 @@ private:
   mutable std::map<int, Thumb> thumbs_;
   const minui_gfx::Image* thumbnail(int slot, int w, int h) const;
 };
+
+// upstream's draw_picker (menu.h), in the launcher's look: the title in its
+// pill, the note, the choices as an option list with the selected one in
+// its pills, the "don't ask again" switch as a row of its own (selected
+// when `selected` is rows.size()), and the hint at the foot. The menu does
+// not exist yet when the frontend asks, so the look comes from the MINUI_*
+// environment, as MinUiMenu's own constructor reads it. True while the
+// selected choice is too long for its row and runs as a marquee, so the
+// caller keeps drawing.
+bool minui_draw_picker(const Canvas& d, const char* title, const char* note, const std::vector<std::string>& rows,
+                       int selected, bool remember, const char* remember_label, const char* hint, u32 marquee_ms);
 
 } // namespace ds::sdl
