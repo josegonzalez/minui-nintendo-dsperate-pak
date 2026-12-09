@@ -40,7 +40,7 @@ setup() {
     dsp_seed_config
     [ -f "$DSP_CONFIG" ]
     [ "$(cat "$DSP_DEVICE_FILE")" = "no-sticks" ]
-    grep -q "stylus_dpad" "$DSP_CONFIG"
+    grep -q "stylus_hold" "$DSP_CONFIG"
 }
 
 @test "seeding substitutes every path token" {
