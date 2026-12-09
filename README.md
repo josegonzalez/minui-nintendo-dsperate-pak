@@ -1,6 +1,6 @@
 # minui-nintendo-dsperate-pak
 
-A MinUI Emu Pak for Nintendo DS, wrapping the standalone [DSperate](https://github.com/beebono/DSperate) emulator (version 3.0.5).
+A MinUI Emu Pak for Nintendo DS, wrapping the standalone [DSperate](https://github.com/beebono/DSperate) emulator (version 4.4.2).
 
 DSperate reimplements DraStic's JIT and NEON rendering techniques with an ARM to AArch64 recompiler, a threaded software rasteriser, save states, Action Replay cheats and RetroAchievements. Unlike DraStic it needs no BIOS dump to play games.
 
@@ -99,8 +99,10 @@ The pause menu looks and works like the one every other system on the card uses:
 - Continue: Back to the game.
 - Save: Saves a state to the slot shown. Left and right pick one of eight slots, and the window beside the list shows what each one holds.
 - Load: Loads the state in the slot shown.
-- Options: Every setting DSperate has, as lists: Emulation, Visual FX, Layout, Controls, Shortcuts and DS Options, then Cheats and Achievements when the game has them, Manage Save Slots to delete states, Save Changes to choose whether changes apply to every game or only this one, and Reset Game.
+- Options: Every setting DSperate has, as lists: Emulation, Visual FX, Layout, Controls, Analog, Shortcuts and DS Options, then Cheats and Achievements when the game has them, Manage Save Slots to delete states, Save Changes to choose whether changes apply to every game or only this one, and Reset Game.
 - Quit: Fades the screen to black and returns to the launcher. The quit shortcut fades out the same way.
+
+Controls ends with STYLUS SPEED, how fast a stick or the d-pad moves the pen. Analog holds the stick settings, and a link to the game's analog cheats when it has any. The DS nickname and message and the RetroAchievements login are typed on an on-screen keyboard. Rows that do nothing on these devices, such as the menu language and brightness, are not shown.
 
 On NextUI the menu follows the theme colours and font chosen in NextUI's settings. On MinUI it uses MinUI's own look.
 
@@ -110,11 +112,12 @@ The MENU tap is `pause.alt = mod` in the `[padhotkeys]` section of the config. C
 
 Options > Visual FX has a SHADER PRESET row, and a SHADERS (ADVANCED) page under it, for the screen shaders of [NextUI](https://github.com/LoveRetro/NextUI), of [rgds-core](https://github.com/kleinrein/rgds-core) and the libretro ones it ships, and a CRT look.
 
-SHADER PRESET picks one of NextUI's presets, one of rgds-core's, or `crt`, and sets the rows on the SHADERS (ADVANCED) page to match. Changing a row there makes the preset `custom`.
+SHADER PRESET picks one of NextUI's presets, one of rgds-core's, or `crt`, and sets COLOUR and the rows on the SHADERS (ADVANCED) page to match. Changing one of them makes the preset `custom`.
+
+COLOUR is DSperate's own row on Visual FX, with this pak's colours added to DSperate's two: another screen's colours, or a mood. `nds` (shown as DS), `nds_lite` (DS LITE), `natural_vision`, `nds_natural_vision`, `ds_classic`, `natural`, `vivid`, `bold`, `gba`, `warm_paper`, `cool_crisp`, `pocket_green` and `amber`. It works on every device. A config that says `ds_lite`, this pak's name for it before DSperate had it, still reads as `nds_lite`.
 
 The SHADERS (ADVANCED) page has:
 
-- COLOUR: another screen's colours, or a mood. `nds`, `natural_vision`, `nds_natural_vision`, `ds_classic`, `ds_lite`, `natural`, `vivid`, `bold`, `gba`, `warm_paper`, `cool_crisp`, `pocket_green` and `amber`. It works on every device.
 - SCALING: how the DS's pixels are resampled to the panel, in place of the plain nearest one. `sharp_bilinear`, `pixellate`, `sharp_shimmerless`, `shimmerless_grid`, `shimmerless_vrgb`, `edge1pixel`, `smooth_3x`, `bicubic`, `aa_4`, `waterpaint` and `scale3x`.
 - FILTER: a pass over each DS pixel and its neighbours before the picture is scaled. `fast_sharpen` and `pixel_art_aa`. It works on every device.
 - PATTERN: what each DS pixel looks like on the panel. `lcd`, `zfast_lcd`, `scanlines`, `soft_grid`, `ds_classic`, `ds_lite`, `gba`, `rgb_stripes`, `beads`, `tiles`, `crt`, `lcd3x`, `scanline`, `res_scanlines`, `res_scanlines_auto` and `retro_v2`. It needs a screen shown larger than the DS's own. rgds-core's fade in between one and two times the size, as they do there.
@@ -144,7 +147,7 @@ rgds-core and libretro name their presets differently. In these rows they are:
 | Preset | COLOUR | SCALING | PATTERN |
 | --- | --- | --- | --- |
 | DS Classic | `ds_classic` | `off` | `ds_classic` |
-| DS Lite | `ds_lite` | `off` | `ds_lite` |
+| DS Lite | `nds_lite` | `off` | `ds_lite` |
 | GBA Color | `gba` | `off` | `off` |
 | GBA screen | `gba` | `off` | `gba` |
 | Pixel beads | `bold` | `off` | `beads` |
@@ -172,9 +175,9 @@ Three of them are not exactly rgds-core's:
 
 ## Saves & States
 
-- Game saves are stored in `/Saves/DSP/`.
+- Game saves are stored in `/Saves/DSP/`. DSperate reads and writes its own `.sav`, DraStic's `.dsv` or RetroArch's `.srm`, whichever the game already has. When there is more than one, it asks which to use before the game starts, in the launcher's look. Options > Emulation > SAVE FILE picks one for good.
 - Save states are stored in `/.userdata/shared/DSP-dsperate/`, named after the rom.
-- Screenshots are written to `/Screenshots/`, named the way NextUI names them, including the game's name from a `map.txt` beside the rom. Each one shows "Screenshot saved" unless NextUI's screenshot notification is turned off.
+- Screenshots are written to `/Screenshots/`, named the way NextUI names them, including the game's name from a `map.txt` beside the rom. Each one shows "Screenshot saved" unless NextUI's screenshot notification is turned off, and "Screenshot not saved" when it could not be written.
 - Cheats are read from `/Cheats/DSP/usrcheat.dat` if present.
 
 Saving or loading a state also leaves the launcher a thumbnail, so the game shows up in the game switcher and offers RESUME when you next open it.
