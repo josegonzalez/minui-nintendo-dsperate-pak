@@ -49,7 +49,7 @@ fi
 # recorded link command is the only place it shows. 'ninja -t commands' reprints
 # without rebuilding, so this is free.
 if [ -n "${PREFIX_LOCAL:-}" ] && [ -f "$PREFIX_LOCAL/lib/pkgconfig/sdl2.pc" ]; then
-    ninja -C "$BUILD_DIR" -t commands dsperate | grep -q -- "-L$PREFIX_LOCAL/lib" ||
+    grep -q -- "-L$PREFIX_LOCAL/lib" < <(ninja -C "$BUILD_DIR" -t commands dsperate) ||
         die "dsperate was linked without -L$PREFIX_LOCAL/lib; it would bind the sysroot SDL2"
 fi
 
